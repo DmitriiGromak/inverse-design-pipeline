@@ -1,0 +1,2776 @@
+diff --git a/inference/model_runners.py b/inference/model_runners.py
+index 3099dad..800308a 100644
+--- a/inference/model_runners.py
++++ b/inference/model_runners.py
+@@ -1,10 +1,12 @@
+ import torch
++from torch.serialization import add_safe_globals
++add_safe_globals([slice])
+ import numpy as np
+ from omegaconf import DictConfig, OmegaConf
+ from RoseTTAFoldModel import RoseTTAFoldModule
+ from kinematics import get_init_xyz, xyz_to_t2d
+ from diffusion import Diffuser
+-from chemical import seq2chars
++from chemical import seq2chars, one_letter
+ from util_module import ComputeAllAtomCoords
+ from contigs import ContigMap
+ from inference import utils as iu
+@@ -18,19 +20,79 @@ from hydra.core.hydra_config import HydraConfig
+ import os
+ 
+ import sys
+-SCRIPT_DIR=os.path.dirname(os.path.realpath(__file__))
+-sys.path.append(SCRIPT_DIR + '../') # to access RF structure prediction stuff 
++
++SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
++sys.path.append(SCRIPT_DIR + '../')  # to access RF structure prediction stuff
+ 
+ from model_input_logger import pickle_function_call
+ 
+-TOR_INDICES  = util.torsion_indices
++TOR_INDICES = util.torsion_indices
+ TOR_CAN_FLIP = util.torsion_can_flip
+-REF_ANGLES   = util.reference_angles
++REF_ANGLES = util.reference_angles
+ 
+ # Check for cache schedule
+ if not os.path.exists(f'{SCRIPT_DIR}/../schedules'):
+     os.mkdir(f'{SCRIPT_DIR}/../schedules')
+ 
++sys.path.append('/content/ProteinMPNN/')
++
++from protein_mpnn_utils import tied_featurize, ProteinMPNN
++
++def predict_sequence_for_complex(model, px0, target_seq, binderlen, device, temperature=0.1):
++    """
++    Predicts the binder sequence using ProteinMPNN and returns the full sequence as a one-hot tensor.
++    """
++    backbone_coords = px0[:, :4, :]
++    full_seq = target_seq + 'A' * binderlen
++    coords_dict_A = {
++        'N_chain_A': backbone_coords[binderlen:, 0].cpu().numpy().tolist(),
++        'CA_chain_A': backbone_coords[binderlen:, 1].cpu().numpy().tolist(),
++        'C_chain_A': backbone_coords[binderlen:, 2].cpu().numpy().tolist(),
++        'O_chain_A': backbone_coords[binderlen:, 3].cpu().numpy().tolist(),
++    }
++    coords_dict_B = {
++        'N_chain_B': backbone_coords[:binderlen, 0].cpu().numpy().tolist(),
++        'CA_chain_B': backbone_coords[:binderlen, 1].cpu().numpy().tolist(),
++        'C_chain_B': backbone_coords[:binderlen, 2].cpu().numpy().tolist(),
++        'O_chain_B': backbone_coords[:binderlen, 3].cpu().numpy().tolist(),
++    }
++    protein = {
++        'name': 'complex',
++        'seq': full_seq,
++        'seq_chain_A': target_seq,
++        'seq_chain_B': 'A' * binderlen,
++        'coords_chain_A': coords_dict_A,
++        'coords_chain_B': coords_dict_B,
++    }
++    batch = [protein]
++    chain_dict = {'complex': (['B'], ['A'])}
++    X, S, mask, lengths, chain_M, chain_encoding_all, _, _, _, _, chain_M_pos, omit_AA_mask, residue_idx, dihedral_mask, tied_pos_list_of_lists_list, pssm_coef, pssm_bias, pssm_log_odds_all, bias_by_res_all, tied_beta = tied_featurize(
++        batch, device, chain_dict, fixed_position_dict=None, omit_AA_dict=None, tied_positions_dict=None, pssm_dict=None, bias_by_res_dict=None
++    )
++    randn = torch.randn(chain_M.shape, device=device)
++    omit_AAs_np = np.array([0.0] * 21)
++    bias_AAs_np = np.zeros(21)
++    pssm_multi = 0.0
++    pssm_log_odds_flag = False
++    pssm_log_odds_mask = torch.zeros_like(pssm_log_odds_all)
++    pssm_bias_flag = False
++    sample_dict = model.sample(
++        X, randn, S, chain_M, chain_encoding_all, residue_idx, mask=mask, temperature=temperature,
++        omit_AAs_np=omit_AAs_np, bias_AAs_np=bias_AAs_np, chain_M_pos=chain_M_pos, omit_AA_mask=omit_AA_mask,
++        pssm_coef=pssm_coef, pssm_bias=pssm_bias, pssm_multi=pssm_multi, pssm_log_odds_flag=pssm_log_odds_flag,
++        pssm_log_odds_mask=pssm_log_odds_mask, pssm_bias_flag=pssm_bias_flag, bias_by_res=bias_by_res_all
++    )
++    S_sample = sample_dict["S"]
++    alphabet = 'ACDEFGHIKLMNPQRSTVWY-'
++    aa_to_idx = {aa: i for i, aa in enumerate(one_letter)}
++    target_indices = torch.tensor([aa_to_idx[aa] for aa in target_seq], device=device)
++    binder_indices = S_sample[0, :binderlen].to(device)
++    binder_indices_rf = torch.tensor([aa_to_idx[alphabet[i]] for i in binder_indices], device=device)
++    full_indices = torch.cat([binder_indices_rf, target_indices], dim=0)
++    one_hot_seq = torch.nn.functional.one_hot(full_indices, num_classes=22).float()
++    return one_hot_seq
++
++
+ class Sampler:
+ 
+     def __init__(self, conf: DictConfig):
+@@ -41,13 +103,13 @@ class Sampler:
+         """
+         self.initialized = False
+         self.initialize(conf)
+-        
++
+     def initialize(self, conf: DictConfig) -> None:
+         """
+         Initialize sampler.
+         Args:
+             conf: Configuration
+-        
++
+         - Selects appropriate model from input
+         - Assembles Config from model checkpoint and command line overrides
+ 
+@@ -69,7 +131,8 @@ class Sampler:
+         # Initialize inference only helper objects to Sampler
+         if conf.inference.ckpt_override_path is not None:
+             self.ckpt_path = conf.inference.ckpt_override_path
+-            print("WARNING: You're overriding the checkpoint path from the defaults. Check that the model you're providing can run with the inputs you're providing.")
++            print(
++                "WARNING: You're overriding the checkpoint path from the defaults. Check that the model you're providing can run with the inputs you're providing.")
+         else:
+             if conf.contigmap.inpaint_seq is not None or conf.contigmap.provide_seq is not None:
+                 # use model trained for inpaint_seq
+@@ -77,7 +140,7 @@ class Sampler:
+                     # this is only used for partial diffusion
+                     assert conf.diffuser.partial_T is not None, "The provide_seq input is specifically for partial diffusion"
+                 if conf.scaffoldguided.scaffoldguided:
+-                    self.ckpt_path=f'{SCRIPT_DIR}/../models/InpaintSeq_Fold_ckpt.pt'
++                    self.ckpt_path = f'{SCRIPT_DIR}/../models/InpaintSeq_Fold_ckpt.pt'
+                 else:
+                     self.ckpt_path = f'{SCRIPT_DIR}/../models/InpaintSeq_ckpt.pt'
+             elif conf.ppi.hotspot_res is not None and conf.scaffoldguided.scaffoldguided is False:
+@@ -91,7 +154,7 @@ class Sampler:
+                 self.ckpt_path = f'{SCRIPT_DIR}/../models/Base_ckpt.pt'
+         # for saving in trb file:
+         assert self._conf.inference.trb_save_ckpt_path is None, "trb_save_ckpt_path is not the place to specify an input model. Specify in inference.ckpt_override_path"
+-        self._conf['inference']['trb_save_ckpt_path']=self.ckpt_path
++        self._conf['inference']['trb_save_ckpt_path'] = self.ckpt_path
+ 
+         #######################
+         ### Assemble Config ###
+@@ -107,7 +170,7 @@ class Sampler:
+             self.assemble_config_from_chk()
+ 
+         # self.initialize_sampler(conf)
+-        self.initialized=True
++        self.initialized = True
+ 
+         # Initialize helper objects
+         self.inf_conf = self._conf.inference
+@@ -128,17 +191,17 @@ class Sampler:
+                 self.inf_conf.symmetry,
+                 self.inf_conf.model_only_neighbors,
+                 self.inf_conf.recenter,
+-                self.inf_conf.radius, 
++                self.inf_conf.radius,
+             )
+         else:
+             self.symmetry = None
+ 
+         self.allatom = ComputeAllAtomCoords().to(self.device)
+-        
++
+         if self.inf_conf.input_pdb is None:
+             # set default pdb
+-            script_dir=os.path.dirname(os.path.realpath(__file__))
+-            self.inf_conf.input_pdb=os.path.join(script_dir, '../examples/input_pdbs/1qys.pdb')
++            script_dir = os.path.dirname(os.path.realpath(__file__))
++            self.inf_conf.input_pdb = os.path.join(script_dir, '../examples/input_pdbs/1qys.pdb')
+         self.target_feats = iu.process_target(self.inf_conf.input_pdb, parse_hetatom=True, center=False)
+         self.chain_idx = None
+ 
+@@ -151,7 +214,29 @@ class Sampler:
+             self.t_step_input = int(self.diffuser_conf.partial_T)
+         else:
+             self.t_step_input = int(self.diffuser_conf.T)
+-        
++
++        ##############################
++        ### Initialize ProteinMPNN ###
++        ##############################
++
++        hidden_dim = 128
++        num_layers = 3
++        ca_only = False  # Set to True if your tensor is CA-only
++
++        model = ProteinMPNN(
++            ca_only=ca_only, num_letters=21, node_features=hidden_dim, edge_features=hidden_dim,
++            hidden_dim=hidden_dim, num_encoder_layers=num_layers, num_decoder_layers=num_layers,
++            augment_eps=0.0, k_neighbors=48  # Adjust k_neighbors based on checkpoint
++        )
++        model.to(self.device)
++
++        # Load pre-trained weights (adjust path to your checkpoint)
++        checkpoint_path = "/content/ProteinMPNN/vanilla_model_weights/v_48_020.pt"  # Example path
++        checkpoint = torch.load(checkpoint_path, map_location=self.device)
++        model.load_state_dict(checkpoint['model_state_dict'])
++        model.eval()
++        self.proteinmpnn_model = model
++
+     @property
+     def T(self):
+         '''
+@@ -168,7 +253,7 @@ class Sampler:
+         self._log.info(f'Reading checkpoint from {self.ckpt_path}')
+         print('This is inf_conf.ckpt_path')
+         print(self.ckpt_path)
+-        self.ckpt  = torch.load(
++        self.ckpt = torch.load(
+             self.ckpt_path, weights_only=False,
+             map_location=self.device)
+ 
+@@ -182,7 +267,7 @@ class Sampler:
+         Actions:
+             - Replaces all -model and -diffuser items
+             - Throws a warning if there are items in -model and -diffuser that aren't in the checkpoint
+-        
++
+         This throws an error if there is a flag in the checkpoint 'config_dict' that isn't in the inference config.
+         This should ensure that whenever a feature is added in the training setup, it is accounted for in the inference script.
+ 
+@@ -193,28 +278,31 @@ class Sampler:
+             overrides = HydraConfig.get().overrides.task
+         print("Assembling -model, -diffuser and -preprocess configs from checkpoint")
+ 
+-        for cat in ['model','diffuser','preprocess']:
++        for cat in ['model', 'diffuser', 'preprocess']:
+             for key in self._conf[cat]:
+                 try:
+                     print(f"USING MODEL CONFIG: self._conf[{cat}][{key}] = {self.ckpt['config_dict'][cat][key]}")
+                     self._conf[cat][key] = self.ckpt['config_dict'][cat][key]
+                 except:
+                     pass
+-        
++
+         # add overrides back in again
+         for override in overrides:
+-            if override.split(".")[0] in ['model','diffuser','preprocess']:
+-                print(f'WARNING: You are changing {override.split("=")[0]} from the value this model was trained with. Are you sure you know what you are doing?') 
++            if override.split(".")[0] in ['model', 'diffuser', 'preprocess']:
++                print(
++                    f'WARNING: You are changing {override.split("=")[0]} from the value this model was trained with. Are you sure you know what you are doing?')
+                 mytype = type(self._conf[override.split(".")[0]][override.split(".")[1].split("=")[0]])
+-                self._conf[override.split(".")[0]][override.split(".")[1].split("=")[0]] = mytype(override.split("=")[1])
++                self._conf[override.split(".")[0]][override.split(".")[1].split("=")[0]] = mytype(
++                    override.split("=")[1])
+ 
+     def load_model(self):
+         """Create RosettaFold model from preloaded checkpoint."""
+-        
++
+         # Read input dimensions from checkpoint.
+-        self.d_t1d=self._conf.preprocess.d_t1d
+-        self.d_t2d=self._conf.preprocess.d_t2d
+-        model = RoseTTAFoldModule(**self._conf.model, d_t1d=self.d_t1d, d_t2d=self.d_t2d, T=self._conf.diffuser.T).to(self.device)
++        self.d_t1d = self._conf.preprocess.d_t1d
++        self.d_t2d = self._conf.preprocess.d_t2d
++        model = RoseTTAFoldModule(**self._conf.model, d_t1d=self.d_t1d, d_t2d=self.d_t2d, T=self._conf.diffuser.T).to(
++            self.device)
+         if self._conf.logging.inputs:
+             pickle_dir = pickle_function_call(model, 'forward', 'inference')
+             print(f'pickle_dir: {pickle_dir}')
+@@ -245,15 +333,15 @@ class Sampler:
+     def sample_init(self, return_forward_trajectory=False):
+         """
+         Initial features to start the sampling process.
+-        
++
+         Modify signature and function body for different initialization
+         based on the config.
+-        
++
+         Returns:
+             xt: Starting positions with a portion of them randomly sampled.
+             seq_t: Starting sequence with a portion of them set to unknown.
+         """
+-        
++
+         #######################
+         ### Parse input pdb ###
+         #######################
+@@ -268,16 +356,15 @@ class Sampler:
+ 
+         self.contig_map = self.construct_contig(self.target_feats)
+         self.mappings = self.contig_map.get_mappings()
+-        self.mask_seq = torch.from_numpy(self.contig_map.inpaint_seq)[None,:]
+-        self.mask_str = torch.from_numpy(self.contig_map.inpaint_str)[None,:]
+-        self.binderlen =  len(self.contig_map.inpaint)     
++        self.mask_seq = torch.from_numpy(self.contig_map.inpaint_seq)[None, :]
++        self.mask_str = torch.from_numpy(self.contig_map.inpaint_str)[None, :]
++        self.binderlen = len(self.contig_map.inpaint)
+ 
+         ####################
+         ### Get Hotspots ###
+         ####################
+ 
+-        self.hotspot_0idx=iu.get_idx0_hotspots(self.mappings, self.ppi_conf, self.binderlen)
+-
++        self.hotspot_0idx = iu.get_idx0_hotspots(self.mappings, self.ppi_conf, self.binderlen)
+ 
+         #####################################
+         ### Initialise Potentials Manager ###
+@@ -298,11 +385,11 @@ class Sampler:
+         mask_27 = self.target_feats['mask_27']
+         seq_orig = self.target_feats['seq']
+         L_mapped = len(self.contig_map.ref)
+-        contig_map=self.contig_map
++        contig_map = self.contig_map
+ 
+         self.diffusion_mask = self.mask_str
+-        self.chain_idx=['A' if i < self.binderlen else 'B' for i in range(L_mapped)]
+-        
++        self.chain_idx = ['A' if i < self.binderlen else 'B' for i in range(L_mapped)]
++
+         ####################################
+         ### Generate initial coordinates ###
+         ####################################
+@@ -310,7 +397,7 @@ class Sampler:
+         if self.diffuser_conf.partial_T:
+             if self.symmetry is not None:
+                 L = L_mapped // self.symmetry.order
+-                xyz_mapped = torch.full((L_mapped,27,3),np.nan)
++                xyz_mapped = torch.full((L_mapped, 27, 3), np.nan)
+                 atom_mask_mapped = torch.full((L_mapped, 27), False)
+                 xyz_mapped[:L] = xyz_27[:L]
+                 atom_mask_mapped[:L] = mask_27[:L]
+@@ -323,43 +410,43 @@ class Sampler:
+                         be no offset between the index of a residue in the input and the index of the \
+                         residue in the output, {contig_map.hal_idx0} != {contig_map.ref_idx0}'
+                 # Partially diffusing from a known structure
+-                xyz_mapped=xyz_27
++                xyz_mapped = xyz_27
+                 atom_mask_mapped = mask_27
+         else:
+             # Fully diffusing from points initialised at the origin
+             # adjust size of input xt according to residue map
+-            xyz_mapped = torch.full((1,1,L_mapped,27,3), np.nan)
+-            xyz_mapped[:, :, contig_map.hal_idx0, ...] = xyz_27[contig_map.ref_idx0,...]
++            xyz_mapped = torch.full((1, 1, L_mapped, 27, 3), np.nan)
++            xyz_mapped[:, :, contig_map.hal_idx0, ...] = xyz_27[contig_map.ref_idx0, ...]
+             xyz_motif_prealign = xyz_mapped.clone()
+-            motif_prealign_com = xyz_motif_prealign[0,0,:,1].mean(dim=0)
+-            self.motif_com = xyz_27[contig_map.ref_idx0,1].mean(dim=0)
++            motif_prealign_com = xyz_motif_prealign[0, 0, :, 1].mean(dim=0)
++            self.motif_com = xyz_27[contig_map.ref_idx0, 1].mean(dim=0)
+             xyz_mapped = get_init_xyz(xyz_mapped, center=self.symmetry is None).squeeze()
+             # adjust the size of the input atom map
+             atom_mask_mapped = torch.full((L_mapped, 27), False)
+             atom_mask_mapped[contig_map.hal_idx0] = mask_27[contig_map.ref_idx0]
+ 
+-        # Diffuse the contig-mapped coordinates 
++        # Diffuse the contig-mapped coordinates
+         if self.diffuser_conf.partial_T:
+             assert self.diffuser_conf.partial_T <= self.diffuser_conf.T, "Partial_T must be less than T"
+             self.t_step_input = int(self.diffuser_conf.partial_T)
+         else:
+             self.t_step_input = int(self.diffuser_conf.T)
+-        t_list = np.arange(1, self.t_step_input+1)
++        t_list = np.arange(1, self.t_step_input + 1)
+ 
+         #################################
+         ### Generate initial sequence ###
+         #################################
+ 
+-        seq_t = torch.full((1,L_mapped), 21).squeeze() # 21 is the mask token
++        seq_t = torch.full((1, L_mapped), 21).squeeze()  # 21 is the mask token
+         seq_t[contig_map.hal_idx0] = seq_orig[contig_map.ref_idx0]
+-        
++
+         # Unmask sequence if desired
+         if self._conf.contigmap.provide_seq is not None:
+-            seq_t[self.mask_seq.squeeze()] = seq_orig[self.mask_seq.squeeze()] 
++            seq_t[self.mask_seq.squeeze()] = seq_orig[self.mask_seq.squeeze()]
+ 
+         seq_t[~self.mask_seq.squeeze()] = 21
+-        seq_t    = torch.nn.functional.one_hot(seq_t, num_classes=22).float() # [L,22]
+-        seq_orig = torch.nn.functional.one_hot(seq_orig, num_classes=22).float() # [L,22]
++        seq_t = torch.nn.functional.one_hot(seq_t, num_classes=22).float()  # [L,22]
++        seq_orig = torch.nn.functional.one_hot(seq_orig, num_classes=22).float()  # [L,22]
+ 
+         ############################################################################
+         if self.symmetry is not None:
+@@ -372,7 +459,7 @@ class Sampler:
+             atom_mask_mapped.squeeze(),
+             diffusion_mask=self.diffusion_mask.squeeze(),
+             t_list=t_list)
+-        xT = fa_stack[-1].squeeze()[:,:14,:]
++        xT = fa_stack[-1].squeeze()[:, :14, :]
+         xt = torch.clone(xT)
+ 
+         self.denoiser = self.construct_denoiser(len(self.contig_map.ref), visible=self.mask_seq.squeeze())
+@@ -384,7 +471,7 @@ class Sampler:
+         if self.symmetry is not None:
+             xt, seq_t = self.symmetry.apply_symmetry(xt, seq_t)
+         self._log.info(f'Sequence init: {seq2chars(torch.argmax(seq_t, dim=-1))}')
+-        
++
+         self.msa_prev = None
+         self.pair_prev = None
+         self.state_prev = None
+@@ -400,9 +487,10 @@ class Sampler:
+                 het_names = np.array([i['name'].strip() for i in self.target_feats['info_het']])
+                 xyz_het = self.target_feats['xyz_het'][het_names == self._conf.potentials.substrate]
+                 xyz_het = torch.from_numpy(xyz_het)
+-                assert xyz_het.shape[0] > 0, f'expected >0 heteroatoms from ligand with name {self._conf.potentials.substrate}'
+-                xyz_motif_prealign = xyz_motif_prealign[0,0][self.diffusion_mask.squeeze()]
+-                motif_prealign_com = xyz_motif_prealign[:,1].mean(dim=0)
++                assert xyz_het.shape[
++                           0] > 0, f'expected >0 heteroatoms from ligand with name {self._conf.potentials.substrate}'
++                xyz_motif_prealign = xyz_motif_prealign[0, 0][self.diffusion_mask.squeeze()]
++                motif_prealign_com = xyz_motif_prealign[:, 1].mean(dim=0)
+                 xyz_het_com = xyz_het.mean(dim=0)
+                 for pot in self.potential_manager.potentials_to_apply:
+                     pot.motif_substrate_atoms = xyz_het
+@@ -412,17 +500,17 @@ class Sampler:
+         return xt, seq_t
+ 
+     def _preprocess(self, seq, xyz_t, t, repack=False):
+-        
++
+         """
+         Function to prepare inputs to diffusion model
+-        
+-            seq (L,22) one-hot sequence 
++
++            seq (L,22) one-hot sequence
+ 
+             msa_masked (1,1,L,48)
+ 
+             msa_full (1,1,L,25)
+-        
+-            xyz_t (L,14,3) template crds (diffused) 
++
++            xyz_t (L,14,3) template crds (diffused)
+ 
+             t1d (1,L,28) this is the t1d before tacking on the chi angles:
+                 - seq + unknown/mask (21)
+@@ -432,7 +520,7 @@ class Sampler:
+                 - contacting residues: for ppi. Target residues in contact with binder (1)
+                 - empty feature (legacy) (1)
+                 - ss (H, E, L, MASK) (4)
+-            
++
+             t2d (1, L, L, 45)
+                 - last plane is block adjacency
+     """
+@@ -445,61 +533,60 @@ class Sampler:
+         ##################
+         ### msa_masked ###
+         ##################
+-        msa_masked = torch.zeros((1,1,L,48))
+-        msa_masked[:,:,:,:22] = seq[None, None]
+-        msa_masked[:,:,:,22:44] = seq[None, None]
+-        msa_masked[:,:,0,46] = 1.0
+-        msa_masked[:,:,-1,47] = 1.0
++        msa_masked = torch.zeros((1, 1, L, 48))
++        msa_masked[:, :, :, :22] = seq[None, None]
++        msa_masked[:, :, :, 22:44] = seq[None, None]
++        msa_masked[:, :, 0, 46] = 1.0
++        msa_masked[:, :, -1, 47] = 1.0
+ 
+         ################
+         ### msa_full ###
+         ################
+-        msa_full = torch.zeros((1,1,L,25))
+-        msa_full[:,:,:,:22] = seq[None, None]
+-        msa_full[:,:,0,23] = 1.0
+-        msa_full[:,:,-1,24] = 1.0
++        msa_full = torch.zeros((1, 1, L, 25))
++        msa_full[:, :, :, :22] = seq[None, None]
++        msa_full[:, :, 0, 23] = 1.0
++        msa_full[:, :, -1, 24] = 1.0
+ 
+         ###########
+         ### t1d ###
+-        ########### 
++        ###########
+ 
+         # Here we need to go from one hot with 22 classes to one hot with 21 classes (last plane is missing token)
+-        t1d = torch.zeros((1,1,L,21))
++        t1d = torch.zeros((1, 1, L, 21))
+ 
+         seqt1d = torch.clone(seq)
+         for idx in range(L):
+-            if seqt1d[idx,21] == 1:
+-                seqt1d[idx,20] = 1
+-                seqt1d[idx,21] = 0
+-        
+-        t1d[:,:,:,:21] = seqt1d[None,None,:,:21]
+-        
++            if seqt1d[idx, 21] == 1:
++                seqt1d[idx, 20] = 1
++                seqt1d[idx, 21] = 0
++
++        t1d[:, :, :, :21] = seqt1d[None, None, :, :21]
+ 
+         # Set timestep feature to 1 where diffusion mask is True, else 1-t/T
+         timefeature = torch.zeros((L)).float()
+         timefeature[self.mask_str.squeeze()] = 1
+-        timefeature[~self.mask_str.squeeze()] = 1 - t/self.T
+-        timefeature = timefeature[None,None,...,None]
++        timefeature[~self.mask_str.squeeze()] = 1 - t / self.T
++        timefeature = timefeature[None, None, ..., None]
+ 
+         t1d = torch.cat((t1d, timefeature), dim=-1).float()
+-        
++
+         #############
+         ### xyz_t ###
+         #############
+         if self.preprocess_conf.sidechain_input:
+-            xyz_t[torch.where(seq == 21, True, False),3:,:] = float('nan')
++            xyz_t[torch.where(seq == 21, True, False), 3:, :] = float('nan')
+         else:
+-            xyz_t[~self.mask_str.squeeze(),3:,:] = float('nan')
++            xyz_t[~self.mask_str.squeeze(), 3:, :] = float('nan')
+ 
+-        xyz_t=xyz_t[None, None]
+-        xyz_t = torch.cat((xyz_t, torch.full((1,1,L,13,3), float('nan'))), dim=3)
++        xyz_t = xyz_t[None, None]
++        xyz_t = torch.cat((xyz_t, torch.full((1, 1, L, 13, 3), float('nan'))), dim=3)
+ 
+         ###########
+         ### t2d ###
+         ###########
+         t2d = xyz_to_t2d(xyz_t)
+-        
+-        ###########      
++
++        ###########
+         ### idx ###
+         ###########
+         idx = torch.tensor(self.contig_map.rf)[None]
+@@ -507,15 +594,16 @@ class Sampler:
+         ###############
+         ### alpha_t ###
+         ###############
+-        seq_tmp = t1d[...,:-1].argmax(dim=-1).reshape(-1,L)
+-        alpha, _, alpha_mask, _ = util.get_torsions(xyz_t.reshape(-1,L,27,3), seq_tmp, TOR_INDICES, TOR_CAN_FLIP, REF_ANGLES)
+-        alpha_mask = torch.logical_and(alpha_mask, ~torch.isnan(alpha[...,0]))
++        seq_tmp = t1d[..., :-1].argmax(dim=-1).reshape(-1, L)
++        alpha, _, alpha_mask, _ = util.get_torsions(xyz_t.reshape(-1, L, 27, 3), seq_tmp, TOR_INDICES, TOR_CAN_FLIP,
++                                                    REF_ANGLES)
++        alpha_mask = torch.logical_and(alpha_mask, ~torch.isnan(alpha[..., 0]))
+         alpha[torch.isnan(alpha)] = 0.0
+-        alpha = alpha.reshape(1,-1,L,10,2)
+-        alpha_mask = alpha_mask.reshape(1,-1,L,10,1)
++        alpha = alpha.reshape(1, -1, L, 10, 2)
++        alpha_mask = alpha_mask.reshape(1, -1, L, 10, 1)
+         alpha_t = torch.cat((alpha, alpha_mask), dim=-1).reshape(1, -1, L, 30)
+ 
+-        #put tensors on device
++        # put tensors on device
+         msa_masked = msa_masked.to(self.device)
+         msa_full = msa_full.to(self.device)
+         seq = seq.to(self.device)
+@@ -524,29 +612,30 @@ class Sampler:
+         t1d = t1d.to(self.device)
+         t2d = t2d.to(self.device)
+         alpha_t = alpha_t.to(self.device)
+-        
++
+         ######################
+         ### added_features ###
+         ######################
+-        if self.preprocess_conf.d_t1d >= 24: # add hotspot residues
++        if self.preprocess_conf.d_t1d >= 24:  # add hotspot residues
+             hotspot_tens = torch.zeros(L).float()
+             if self.ppi_conf.hotspot_res is None:
+                 print("WARNING: you're using a model trained on complexes and hotspot residues, without specifying hotspots.\
+                          If you're doing monomer diffusion this is fine")
+-                hotspot_idx=[]
++                hotspot_idx = []
+             else:
+-                hotspots = [(i[0],int(i[1:])) for i in self.ppi_conf.hotspot_res]
+-                hotspot_idx=[]
+-                for i,res in enumerate(self.contig_map.con_ref_pdb_idx):
++                hotspots = [(i[0], int(i[1:])) for i in self.ppi_conf.hotspot_res]
++                hotspot_idx = []
++                for i, res in enumerate(self.contig_map.con_ref_pdb_idx):
+                     if res in hotspots:
+                         hotspot_idx.append(self.contig_map.hal_idx0[i])
+                 hotspot_tens[hotspot_idx] = 1.0
+ 
+             # Add blank (legacy) feature and hotspot tensor
+-            t1d=torch.cat((t1d, torch.zeros_like(t1d[...,:1]), hotspot_tens[None,None,...,None].to(self.device)), dim=-1)
++            t1d = torch.cat((t1d, torch.zeros_like(t1d[..., :1]), hotspot_tens[None, None, ..., None].to(self.device)),
++                            dim=-1)
+ 
+         return msa_masked, msa_full, seq[None], torch.squeeze(xyz_t, dim=0), idx, t1d, t2d, xyz_t, alpha_t
+-        
++
+     def sample_step(self, *, t, x_t, seq_init, final_step):
+         '''Generate the next pose that the model should be supplied at timestep t-1.
+ 
+@@ -555,7 +644,7 @@ class Sampler:
+             seq_t (torch.tensor): (L,22) The sequence at the beginning of this timestep
+             x_t (torch.tensor): (L,14,3) The residue positions at the beginning of this timestep
+             seq_init (torch.tensor): (L,22) The initialized sequence used in updating the sequence.
+-            
++
+         Returns:
+             px0: (L,14,3) The model's prediction of x0.
+             x_t_1: (L,14,3) The updated positions of the next step.
+@@ -566,7 +655,7 @@ class Sampler:
+         msa_masked, msa_full, seq_in, xt_in, idx_pdb, t1d, t2d, xyz_t, alpha_t = self._preprocess(
+             seq_init, x_t, t)
+ 
+-        N,L = msa_masked.shape[:2]
++        N, L = msa_masked.shape[:2]
+ 
+         if self.symmetry is not None:
+             idx_pdb, self.chain_idx = self.symmetry.res_idx_procesing(res_idx=idx_pdb)
+@@ -577,41 +666,59 @@ class Sampler:
+ 
+         with torch.no_grad():
+             msa_prev, pair_prev, px0, state_prev, alpha, logits, plddt = self.model(msa_masked,
+-                                msa_full,
+-                                seq_in,
+-                                xt_in,
+-                                idx_pdb,
+-                                t1d=t1d,
+-                                t2d=t2d,
+-                                xyz_t=xyz_t,
+-                                alpha_t=alpha_t,
+-                                msa_prev = msa_prev,
+-                                pair_prev = pair_prev,
+-                                state_prev = state_prev,
+-                                t=torch.tensor(t),
+-                                return_infer=True,
+-                                motif_mask=self.diffusion_mask.squeeze().to(self.device))
+-
+-        # prediction of X0 
+-        _, px0  = self.allatom(torch.argmax(seq_in, dim=-1), px0, alpha)
+-        px0    = px0.squeeze()[:,:14]
+-        
++                                                                                    msa_full,
++                                                                                    seq_in,
++                                                                                    xt_in,
++                                                                                    idx_pdb,
++                                                                                    t1d=t1d,
++                                                                                    t2d=t2d,
++                                                                                    xyz_t=xyz_t,
++                                                                                    alpha_t=alpha_t,
++                                                                                    msa_prev=msa_prev,
++                                                                                    pair_prev=pair_prev,
++                                                                                    state_prev=state_prev,
++                                                                                    t=torch.tensor(t),
++                                                                                    return_infer=True,
++                                                                                    motif_mask=self.diffusion_mask.squeeze().to(
++                                                                                        self.device))
++
++        # prediction of X0
++        _, px0 = self.allatom(torch.argmax(seq_in, dim=-1), px0, alpha)
++        _, xt_full = self.allatom(torch.argmax(seq_in, dim=-1), x_t.unsqueeze(0).to(px0.device), alpha)
++        xt_full = xt_full.squeeze().to(x_t.device)
++        px0 = px0.squeeze()[:, :14]
++
+         #####################
+         ### Get next pose ###
+         #####################
+-        
++        seq_t_1 = torch.clone(seq_init)
++        seq_t_1_str = seq2chars(torch.argmax(seq_t_1, dim=-1).tolist())
+         if t > final_step:
+-            seq_t_1 = nn.one_hot(seq_init,num_classes=22).to(self.device)
++            if t - final_step <= (self.T - final_step) / 5 and not self.potential_manager.is_empty_seq():
++                target_seq = seq_t_1_str[self.binderlen:]
++                binder_len = self.binderlen
++                one_hot_seq = predict_sequence_for_complex(
++                    model=self.proteinmpnn_model,
++                    px0=px0,
++                    target_seq=target_seq,
++                    binderlen=binder_len,
++                    device=self.device
++                )
++                seq_t_1_str = seq2chars(torch.argmax(one_hot_seq.to(self.device), dim=-1).tolist())
++            else:
++                seq_t_1_str = None
+             x_t_1, px0 = self.denoiser.get_next_pose(
+                 xt=x_t,
+                 px0=px0,
+                 t=t,
+                 diffusion_mask=self.mask_str.squeeze(),
+-                align_motif=self.inf_conf.align_motif
++                align_motif=self.inf_conf.align_motif,
++                include_motif_sidechains=self.preprocess_conf.motif_sidechain_input,
++                seq=seq_t_1_str,
++                xt_full=xt_full
+             )
+         else:
+             x_t_1 = torch.clone(px0).to(x_t.device)
+-            seq_t_1 = torch.clone(seq_init)
+             px0 = px0.to(x_t.device)
+ 
+         if self.symmetry is not None:
+@@ -619,7 +726,6 @@ class Sampler:
+ 
+         return px0, x_t_1, seq_t_1, plddt
+ 
+-
+ class SelfConditioning(Sampler):
+     """
+     Model Runner for self conditioning
+@@ -643,20 +749,20 @@ class SelfConditioning(Sampler):
+ 
+         msa_masked, msa_full, seq_in, xt_in, idx_pdb, t1d, t2d, xyz_t, alpha_t = self._preprocess(
+             seq_init, x_t, t)
+-        B,N,L = xyz_t.shape[:3]
++        B, N, L = xyz_t.shape[:3]
+ 
+         ##################################
+         ######## Str Self Cond ###########
+         ##################################
+-        if (t < self.diffuser.T) and (t != self.diffuser_conf.partial_T):   
+-            zeros = torch.zeros(B,1,L,24,3).float().to(xyz_t.device)
+-            xyz_t = torch.cat((self.prev_pred.unsqueeze(1),zeros), dim=-2) # [B,T,L,27,3]
+-            t2d_44   = xyz_to_t2d(xyz_t) # [B,T,L,L,44]
++        if (t < self.diffuser.T) and (t != self.diffuser_conf.partial_T):
++            zeros = torch.zeros(B, 1, L, 24, 3).float().to(xyz_t.device)
++            xyz_t = torch.cat((self.prev_pred.unsqueeze(1), zeros), dim=-2)  # [B,T,L,27,3]
++            t2d_44 = xyz_to_t2d(xyz_t)  # [B,T,L,L,44]
+         else:
+             xyz_t = torch.zeros_like(xyz_t)
+-            t2d_44   = torch.zeros_like(t2d[...,:44])
++            t2d_44 = torch.zeros_like(t2d[..., :44])
+         # No effect if t2d is only dim 44
+-        t2d[...,:44] = t2d_44
++        t2d[..., :44] = t2d_44
+ 
+         if self.symmetry is not None:
+             idx_pdb, self.chain_idx = self.symmetry.res_idx_procesing(res_idx=idx_pdb)
+@@ -667,46 +773,65 @@ class SelfConditioning(Sampler):
+ 
+         with torch.no_grad():
+             msa_prev, pair_prev, px0, state_prev, alpha, logits, plddt = self.model(msa_masked,
+-                                msa_full,
+-                                seq_in,
+-                                xt_in,
+-                                idx_pdb,
+-                                t1d=t1d,
+-                                t2d=t2d,
+-                                xyz_t=xyz_t,
+-                                alpha_t=alpha_t,
+-                                msa_prev = None,
+-                                pair_prev = None,
+-                                state_prev = None,
+-                                t=torch.tensor(t),
+-                                return_infer=True,
+-                                motif_mask=self.diffusion_mask.squeeze().to(self.device))   
++                                                                                    msa_full,
++                                                                                    seq_in,
++                                                                                    xt_in,
++                                                                                    idx_pdb,
++                                                                                    t1d=t1d,
++                                                                                    t2d=t2d,
++                                                                                    xyz_t=xyz_t,
++                                                                                    alpha_t=alpha_t,
++                                                                                    msa_prev=None,
++                                                                                    pair_prev=None,
++                                                                                    state_prev=None,
++                                                                                    t=torch.tensor(t),
++                                                                                    return_infer=True,
++                                                                                    motif_mask=self.diffusion_mask.squeeze().to(
++                                                                                        self.device))
+ 
+             if self.symmetry is not None and self.inf_conf.symmetric_self_cond:
+-                px0 = self.symmetrise_prev_pred(px0=px0,seq_in=seq_in, alpha=alpha)[:,:,:3]
++                px0 = self.symmetrise_prev_pred(px0=px0, seq_in=seq_in, alpha=alpha)[:, :, :3]
+ 
+         self.prev_pred = torch.clone(px0)
+ 
+         # prediction of X0
+-        _, px0  = self.allatom(torch.argmax(seq_in, dim=-1), px0, alpha)
+-        px0    = px0.squeeze()[:,:14]
+-        
++        _, px0 = self.allatom(torch.argmax(seq_in, dim=-1), px0, alpha)
++        _, xt_full = self.allatom(torch.argmax(seq_in, dim=-1), x_t.unsqueeze(0).to(px0.device), alpha)
++        xt_full = xt_full.squeeze().to(x_t.device)
++        px0 = px0.squeeze()[:, :14]
++
+         ###########################
+         ### Generate Next Input ###
+         ###########################
+ 
+         seq_t_1 = torch.clone(seq_init)
++        target_seq = ""
++        seq_t_1_str = seq2chars(torch.argmax(seq_t_1, dim=-1).tolist())
+         if t > final_step:
++            if t - final_step <= (self.T - final_step) / 5 and not self.potential_manager.is_empty_seq():
++                target_seq = seq_t_1_str[self.binderlen:]
++                one_hot_seq = predict_sequence_for_complex(
++                    model=self.proteinmpnn_model,
++                    px0=px0,
++                    target_seq=target_seq,
++                    binderlen=self.binderlen,
++                    device=self.device
++                )
++                seq_t_1_str = seq2chars(torch.argmax(one_hot_seq.to(self.device), dim=-1).tolist())
++            else:
++                seq_t_1_str = None
+             x_t_1, px0 = self.denoiser.get_next_pose(
+                 xt=x_t,
+                 px0=px0,
+                 t=t,
+                 diffusion_mask=self.mask_str.squeeze(),
+                 align_motif=self.inf_conf.align_motif,
+-                include_motif_sidechains=self.preprocess_conf.motif_sidechain_input
++                include_motif_sidechains=self.preprocess_conf.motif_sidechain_input,
++                seq=seq_t_1_str,
++                xt_full=xt_full
+             )
+             self._log.info(
+-                    f'Timestep {t}, input to next step: { seq2chars(torch.argmax(seq_t_1, dim=-1).tolist())}')
++                f'Timestep {t}, input to next step: {seq2chars(torch.argmax(seq_t_1, dim=-1).tolist())}, target: {target_seq}')
+         else:
+             x_t_1 = torch.clone(px0).to(x_t.device)
+             px0 = px0.to(x_t.device)
+@@ -724,15 +849,18 @@ class SelfConditioning(Sampler):
+         """
+         Method for symmetrising px0 output for self-conditioning
+         """
+-        _,px0_aa = self.allatom(torch.argmax(seq_in, dim=-1), px0, alpha)
+-        px0_sym,_ = self.symmetry.apply_symmetry(px0_aa.to('cpu').squeeze()[:,:14], torch.argmax(seq_in, dim=-1).squeeze().to('cpu'))
++        _, px0_aa = self.allatom(torch.argmax(seq_in, dim=-1), px0, alpha)
++        px0_sym, _ = self.symmetry.apply_symmetry(px0_aa.to('cpu').squeeze()[:, :14],
++                                                  torch.argmax(seq_in, dim=-1).squeeze().to('cpu'))
+         px0_sym = px0_sym[None].to(self.device)
+         return px0_sym
+ 
++
+ class ScaffoldedSampler(SelfConditioning):
+-    """ 
++    """
+     Model Runner for Scaffold-Constrained diffusion
+     """
++
+     def __init__(self, conf: DictConfig):
+         """
+         Initialize scaffolded sampler.
+@@ -759,16 +887,16 @@ class ScaffoldedSampler(SelfConditioning):
+                 self.target_ss = torch.load(conf.scaffoldguided.target_ss).long()
+                 self.target_ss = torch.nn.functional.one_hot(self.target_ss, num_classes=4)
+                 if self._conf.scaffoldguided.contig_crop is not None:
+-                    self.target_ss=self.target_ss[self.target_pdb['crop_mask']]
++                    self.target_ss = self.target_ss[self.target_pdb['crop_mask']]
+             if conf.scaffoldguided.target_adj is not None:
+                 self.target_adj = torch.load(conf.scaffoldguided.target_adj).long()
+-                self.target_adj=torch.nn.functional.one_hot(self.target_adj, num_classes=3)
++                self.target_adj = torch.nn.functional.one_hot(self.target_adj, num_classes=3)
+                 if self._conf.scaffoldguided.contig_crop is not None:
+-                        self.target_adj=self.target_adj[self.target_pdb['crop_mask']]
+-                        self.target_adj=self.target_adj[:,self.target_pdb['crop_mask']]
++                    self.target_adj = self.target_adj[self.target_pdb['crop_mask']]
++                    self.target_adj = self.target_adj[:, self.target_pdb['crop_mask']]
+         else:
+             self.target = None
+-            self.target_pdb=False
++            self.target_pdb = False
+ 
+     def sample_init(self):
+         """
+@@ -783,50 +911,51 @@ class ScaffoldedSampler(SelfConditioning):
+ 
+         ##############################
+         ### Auto-contig generation ###
+-        ##############################    
++        ##############################
+ 
+-        if self.contig_conf.contigs is None: 
++        if self.contig_conf.contigs is None:
+             # process target
+-            xT = torch.full((self.L, 27,3), np.nan)
+-            xT = get_init_xyz(xT[None,None]).squeeze()
+-            seq_T = torch.full((self.L,),21)
+-            self.diffusion_mask = torch.full((self.L,),False)
+-            atom_mask = torch.full((self.L,27), False)
+-            self.binderlen=self.L
++            xT = torch.full((self.L, 27, 3), np.nan)
++            xT = get_init_xyz(xT[None, None]).squeeze()
++            seq_T = torch.full((self.L,), 21)
++            self.diffusion_mask = torch.full((self.L,), False)
++            atom_mask = torch.full((self.L, 27), False)
++            self.binderlen = self.L
+ 
+             if self.target:
+                 target_L = np.shape(self.target_pdb['xyz'])[0]
+                 # xyz
+                 target_xyz = torch.full((target_L, 27, 3), np.nan)
+-                target_xyz[:,:14,:] = torch.from_numpy(self.target_pdb['xyz'])
++                target_xyz[:, :14, :] = torch.from_numpy(self.target_pdb['xyz'])
+                 xT = torch.cat((xT, target_xyz), dim=0)
+                 # seq
+                 seq_T = torch.cat((seq_T, torch.from_numpy(self.target_pdb['seq'])), dim=0)
+                 # diffusion mask
+-                self.diffusion_mask = torch.cat((self.diffusion_mask, torch.full((target_L,), True)),dim=0)
++                self.diffusion_mask = torch.cat((self.diffusion_mask, torch.full((target_L,), True)), dim=0)
+                 # atom mask
+                 mask_27 = torch.full((target_L, 27), False)
+-                mask_27[:,:14] = torch.from_numpy(self.target_pdb['mask'])
++                mask_27[:, :14] = torch.from_numpy(self.target_pdb['mask'])
+                 atom_mask = torch.cat((atom_mask, mask_27), dim=0)
+                 self.L += target_L
+                 # generate contigmap object
+                 contig = []
+-                for idx,i in enumerate(self.target_pdb['pdb_idx'][:-1]):
+-                    if idx==0:
+-                        start=i[1]               
+-                    if i[1] + 1 != self.target_pdb['pdb_idx'][idx+1][1] or i[0] != self.target_pdb['pdb_idx'][idx+1][0]:
++                for idx, i in enumerate(self.target_pdb['pdb_idx'][:-1]):
++                    if idx == 0:
++                        start = i[1]
++                    if i[1] + 1 != self.target_pdb['pdb_idx'][idx + 1][1] or i[0] != \
++                            self.target_pdb['pdb_idx'][idx + 1][0]:
+                         contig.append(f'{i[0]}{start}-{i[1]}/0 ')
+-                        start = self.target_pdb['pdb_idx'][idx+1][1]
++                        start = self.target_pdb['pdb_idx'][idx + 1][1]
+                 contig.append(f"{self.target_pdb['pdb_idx'][-1][0]}{start}-{self.target_pdb['pdb_idx'][-1][1]}/0 ")
+                 contig.append(f"{self.binderlen}-{self.binderlen}")
+                 contig = ["".join(contig)]
+             else:
+                 contig = [f"{self.binderlen}-{self.binderlen}"]
+-            self.contig_map=ContigMap(self.target_pdb, contig)
++            self.contig_map = ContigMap(self.target_pdb, contig)
+             self.mappings = self.contig_map.get_mappings()
+             self.mask_seq = self.diffusion_mask
+             self.mask_str = self.diffusion_mask
+-            L_mapped=len(self.contig_map.ref)
++            L_mapped = len(self.contig_map.ref)
+ 
+         ############################
+         ### Specific Contig mode ###
+@@ -840,9 +969,9 @@ class ScaffoldedSampler(SelfConditioning):
+             self.target_feats = iu.process_target(self.inf_conf.input_pdb)
+             self.contig_map = self.construct_contig(self.target_feats)
+             self.mappings = self.contig_map.get_mappings()
+-            self.mask_seq = torch.from_numpy(self.contig_map.inpaint_seq)[None,:]
+-            self.mask_str = torch.from_numpy(self.contig_map.inpaint_str)[None,:]
+-            self.binderlen =  len(self.contig_map.inpaint)
++            self.mask_seq = torch.from_numpy(self.contig_map.inpaint_seq)[None, :]
++            self.mask_str = torch.from_numpy(self.contig_map.inpaint_str)[None, :]
++            self.binderlen = len(self.contig_map.inpaint)
+             target_feats = self.target_feats
+             contig_map = self.contig_map
+ 
+@@ -850,24 +979,24 @@ class ScaffoldedSampler(SelfConditioning):
+             mask_27 = target_feats['mask_27']
+             seq_orig = target_feats['seq']
+             L_mapped = len(self.contig_map.ref)
+-            seq_T=torch.full((L_mapped,),21)
++            seq_T = torch.full((L_mapped,), 21)
+             seq_T[contig_map.hal_idx0] = seq_orig[contig_map.ref_idx0]
+             seq_T[~self.mask_seq.squeeze()] = 21
+-            assert L_mapped==self.adj.shape[0]
++            assert L_mapped == self.adj.shape[0]
+             diffusion_mask = self.mask_str
+             self.diffusion_mask = diffusion_mask
+-            
+-            xT = torch.full((1,1,L_mapped,27,3), np.nan)
+-            xT[:, :, contig_map.hal_idx0, ...] = xyz_27[contig_map.ref_idx0,...]
++
++            xT = torch.full((1, 1, L_mapped, 27, 3), np.nan)
++            xT[:, :, contig_map.hal_idx0, ...] = xyz_27[contig_map.ref_idx0, ...]
+             xT = get_init_xyz(xT).squeeze()
+             atom_mask = torch.full((L_mapped, 27), False)
+             atom_mask[contig_map.hal_idx0] = mask_27[contig_map.ref_idx0]
+- 
++
+         ####################
+         ### Get hotspots ###
+         ####################
+-        self.hotspot_0idx=iu.get_idx0_hotspots(self.mappings, self.ppi_conf, self.binderlen)
+-        
++        self.hotspot_0idx = iu.get_idx0_hotspots(self.mappings, self.ppi_conf, self.binderlen)
++
+         #########################
+         ### Set up potentials ###
+         #########################
+@@ -879,7 +1008,7 @@ class ScaffoldedSampler(SelfConditioning):
+                                                   self.hotspot_0idx,
+                                                   self.binderlen)
+ 
+-        self.chain_idx=['A' if i < self.binderlen else 'B' for i in range(self.L)]
++        self.chain_idx = ['A' if i < self.binderlen else 'B' for i in range(self.L)]
+ 
+         ########################
+         ### Handle Partial T ###
+@@ -890,8 +1019,8 @@ class ScaffoldedSampler(SelfConditioning):
+             self.t_step_input = int(self.diffuser_conf.partial_T)
+         else:
+             self.t_step_input = int(self.diffuser_conf.T)
+-        t_list = np.arange(1, self.t_step_input+1)
+-        seq_T=torch.nn.functional.one_hot(seq_T, num_classes=22).float()
++        t_list = np.arange(1, self.t_step_input + 1)
++        seq_T = torch.nn.functional.one_hot(seq_T, num_classes=22).float()
+ 
+         fa_stack, xyz_true = self.diffuser.diffuse_pose(
+             xT,
+@@ -907,35 +1036,35 @@ class ScaffoldedSampler(SelfConditioning):
+ 
+         self.denoiser = self.construct_denoiser(self.L, visible=self.mask_seq.squeeze())
+ 
+-
+-        xT = torch.clone(fa_stack[-1].squeeze()[:,:14,:])
++        xT = torch.clone(fa_stack[-1].squeeze()[:, :14, :])
+         return xT, seq_T
+-    
++
+     def _preprocess(self, seq, xyz_t, t):
+-        msa_masked, msa_full, seq, xyz_prev, idx_pdb, t1d, t2d, xyz_t, alpha_t = super()._preprocess(seq, xyz_t, t, repack=False)
+-        
++        msa_masked, msa_full, seq, xyz_prev, idx_pdb, t1d, t2d, xyz_t, alpha_t = super()._preprocess(seq, xyz_t, t,
++                                                                                                     repack=False)
++
+         ###################################
+         ### Add Adj/Secondary Structure ###
+         ###################################
+ 
+         assert self.preprocess_conf.d_t1d == 28, "The checkpoint you're using hasn't been trained with sec-struc/block adjacency features"
+         assert self.preprocess_conf.d_t2d == 47, "The checkpoint you're using hasn't been trained with sec-struc/block adjacency features"
+-       
++
+         #####################
+         ### Handle Target ###
+         #####################
+ 
+         if self.target:
+-            blank_ss = torch.nn.functional.one_hot(torch.full((self.L-self.binderlen,), 3), num_classes=4)
++            blank_ss = torch.nn.functional.one_hot(torch.full((self.L - self.binderlen,), 3), num_classes=4)
+             full_ss = torch.cat((self.ss, blank_ss), dim=0)
+             if self._conf.scaffoldguided.target_ss is not None:
+                 full_ss[self.binderlen:] = self.target_ss
+         else:
+             full_ss = self.ss
+-        t1d=torch.cat((t1d, full_ss[None,None].to(self.device)), dim=-1)
++        t1d = torch.cat((t1d, full_ss[None, None].to(self.device)), dim=-1)
+ 
+         t1d = t1d.float()
+-        
++
+         ###########
+         ### t2d ###
+         ###########
+@@ -943,19 +1072,19 @@ class ScaffoldedSampler(SelfConditioning):
+         if self.d_t2d == 47:
+             if self.target:
+                 full_adj = torch.zeros((self.L, self.L, 3))
+-                full_adj[:,:,-1] = 1. #set to mask
++                full_adj[:, :, -1] = 1.  # set to mask
+                 full_adj[:self.binderlen, :self.binderlen] = self.adj
+                 if self._conf.scaffoldguided.target_adj is not None:
+-                    full_adj[self.binderlen:,self.binderlen:] = self.target_adj
++                    full_adj[self.binderlen:, self.binderlen:] = self.target_adj
+             else:
+                 full_adj = self.adj
+-            t2d=torch.cat((t2d, full_adj[None,None].to(self.device)),dim=-1)
++            t2d = torch.cat((t2d, full_adj[None, None].to(self.device)), dim=-1)
+ 
+         ###########
+         ### idx ###
+         ###########
+ 
+         if self.target:
+-            idx_pdb[:,self.binderlen:] += 200
++            idx_pdb[:, self.binderlen:] += 200
+ 
+         return msa_masked, msa_full, seq, xyz_prev, idx_pdb, t1d, t2d, xyz_t, alpha_t
+diff --git a/inference/utils.py b/inference/utils.py
+index b8bc26c..904bde1 100644
+--- a/inference/utils.py
++++ b/inference/utils.py
+@@ -418,15 +418,48 @@ class Denoise:
+ 
+         return Ca_grads
+ 
++    def get_potential_gradients_seq(self, xyz, diffusion_mask, seq):
++        """
++        Same as get_potential_gradients but for potentials with sequence
++        """
++
++        if self.potential_manager == None or self.potential_manager.is_empty_seq():
++            return torch.zeros(xyz.shape[0], 3)
++
++        # seq.requires_grad = True
++        xyz.requires_grad = True
++
++        if not xyz.grad is None:
++            xyz.grad.zero_()
++
++        current_potential = self.potential_manager.compute_all_potentials_seq(xyz, seq)
++        current_potential.backward()
++
++        # Since we are not moving frames, Cb grads are same as Ca grads
++        # Need access to calculated Cb coordinates to be able to get Cb grads though
++        Ca_grads = xyz.grad[:, 1, :]
++
++        if not diffusion_mask == None:
++            Ca_grads[diffusion_mask, :] = 0
++
++        # check for NaN's
++        if torch.isnan(Ca_grads).any():
++            print("WARNING: NaN in potential seq_gradients, replacing with zero grad.")
++            Ca_grads[:] = 0
++
++        return Ca_grads
++
+     def get_next_pose(
+-        self,
+-        xt,
+-        px0,
+-        t,
+-        diffusion_mask,
+-        fix_motif=True,
+-        align_motif=True,
+-        include_motif_sidechains=True,
++            self,
++            xt,
++            px0,
++            t,
++            diffusion_mask,
++            fix_motif=True,
++            align_motif=True,
++            include_motif_sidechains=True,
++            seq=None,
++            xt_full=None,
+     ):
+         """
+         Wrapper function to take px0, xt and t, and to produce xt-1
+@@ -448,6 +481,10 @@ class Denoise:
+             align_motif (bool): Align the model's prediction of the motif to the input motif
+ 
+             include_motif_sidechains (bool): Provide sidechains of the fixed motif to the model
++
++            seq (string): Sequence of amino acids
++
++            xt_full (torch.tensor): Coordinates with sidechains from sequence and rotational frames
+         """
+ 
+         get_allatom = ComputeAllAtomCoords().to(device=xt.device)
+@@ -502,6 +539,13 @@ class Denoise:
+ 
+         ca_deltas += self.potential_manager.get_guide_scale(t) * grad_ca
+ 
++        if seq is not None:
++            grad_ca_seq = self.get_potential_gradients_seq(
++                xt_full.clone(), diffusion_mask=diffusion_mask, seq=seq
++            )
++
++            ca_deltas += self.potential_manager.get_guide_scale_seq(t) * grad_ca_seq
++
+         # add the delta to the new frames
+         frames_next = torch.from_numpy(frames_next) + ca_deltas[:, None, :]  # translate
+ 
+diff --git a/potentials/manager.py b/potentials/manager.py
+index 796e61d..7bf681a 100644
+--- a/potentials/manager.py
++++ b/potentials/manager.py
+@@ -1,77 +1,75 @@
+ import torch
+ from icecream import ic
+ import potentials.potentials as potentials
+-import numpy as np 
++import numpy as np
+ 
+ 
+ def make_contact_matrix(nchain, intra_all=False, inter_all=False, contact_string=None):
+     """
+     Calculate a matrix of inter/intra chain contact indicators
+-    
++
+     Parameters:
+-        nchain (int, required): How many chains are in this design 
+-        
++        nchain (int, required): How many chains are in this design
++
+         contact_str (str, optional): String denoting how to define contacts, comma delimited between pairs of chains
+             '!' denotes repulsive, '&' denotes attractive
+     """
+-    alphabet   = [a for a in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ']
+-    letter2num = {a:i for i,a in enumerate(alphabet)}
+-    
+-    contacts   = np.zeros((nchain,nchain))
+-    written    = np.zeros((nchain,nchain))
+-    
+-    
++    alphabet = [a for a in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ']
++    letter2num = {a: i for i, a in enumerate(alphabet)}
++
++    contacts = np.zeros((nchain, nchain))
++    written = np.zeros((nchain, nchain))
++
+     # intra_all - everything on the diagonal has contact potential
+     if intra_all:
+-        contacts[np.arange(nchain),np.arange(nchain)] = 1
+-    
++        contacts[np.arange(nchain), np.arange(nchain)] = 1
++
+     # inter all - everything off the diagonal has contact potential
+     if inter_all:
+-        mask2d = np.full_like(contacts,False)
++        mask2d = np.full_like(contacts, False)
+         for i in range(len(contacts)):
+             for j in range(len(contacts)):
+-                if i!=j:
+-                    mask2d[i,j] = True
+-        
+-        contacts[mask2d.astype(bool)] = 1
++                if i != j:
++                    mask2d[i, j] = True
+ 
++        contacts[mask2d.astype(bool)] = 1
+ 
+-    # custom contacts/repulsions from user 
++    # custom contacts/repulsions from user
+     if contact_string != None:
+-        contact_list = contact_string.split(',') 
++        contact_list = contact_string.split(',')
+         for c in contact_list:
+             assert len(c) == 3
+-            i,j = letter2num[c[0]],letter2num[c[2]]
++            i, j = letter2num[c[0]], letter2num[c[2]]
+ 
+             symbol = c[1]
+ 
+-            assert symbol in ['!','&']
++            assert symbol in ['!', '&']
+             if symbol == '!':
+-                contacts[i,j] = -1
+-                contacts[j,i] = -1
++                contacts[i, j] = -1
++                contacts[j, i] = -1
+             else:
+-                contacts[i,j] = 1
+-                contacts[j,i] = 1
+-            
+-    return contacts 
++                contacts[i, j] = 1
++                contacts[j, i] = 1
++
++    return contacts
+ 
+ 
+ def calc_nchains(symbol, components=1):
+     """
+-    Calculates number of chains for given symmetry 
++    Calculates number of chains for given symmetry
+     """
+     S = symbol.lower()
+ 
+     if S.startswith('c'):
+-        return int(S[1:])*components 
++        return int(S[1:]) * components
+     elif S.startswith('d'):
+-        return 2*int(S[1:])*components 
++        return 2 * int(S[1:]) * components
+     elif S.startswith('o'):
+         raise NotImplementedError()
+     elif S.startswith('t'):
+-        return 12*components
++        return 12 * components
+     else:
+-        raise RuntimeError('Unknown symmetry symbol ',S)
++        raise RuntimeError('Unknown symmetry symbol ', S)
+ 
+ 
+ class PotentialManager:
+@@ -82,44 +80,42 @@ class PotentialManager:
+         Author: NRB
+     '''
+ 
+-    def __init__(self, 
+-                 potentials_config, 
+-                 ppi_config, 
+-                 diffuser_config, 
++    def __init__(self,
++                 potentials_config,
++                 ppi_config,
++                 diffuser_config,
+                  inference_config,
+                  hotspot_0idx,
+                  binderlen,
+                  ):
+ 
+         self.potentials_config = potentials_config
+-        self.ppi_config        = ppi_config
+-        self.inference_config  = inference_config
++        self.ppi_config = ppi_config
++        self.inference_config = inference_config
+ 
+         self.guide_scale = potentials_config.guide_scale
+         self.guide_decay = potentials_config.guide_decay
+-    
+-        if potentials_config.guiding_potentials is None: 
++
++        if potentials_config.guiding_potentials is None:
+             setting_list = []
+-        else: 
++        else:
+             setting_list = [self.parse_potential_string(potstr) for potstr in potentials_config.guiding_potentials]
+ 
+-
+         # PPI potentials require knowledge about the binderlen which may be detected at runtime
+-        # This is a mechanism to still allow this info to be used in potentials - NRB 
++        # This is a mechanism to still allow this info to be used in potentials - NRB
+         if binderlen > 0:
+-            binderlen_update   = { 'binderlen': binderlen }
+-            hotspot_res_update = { 'hotspot_res': hotspot_0idx }
++            binderlen_update = {'binderlen': binderlen}
++            hotspot_res_update = {'hotspot_res': hotspot_0idx}
+ 
+             for setting in setting_list:
+                 if setting['type'] in potentials.require_binderlen:
+                     setting.update(binderlen_update)
+-
+                 if setting['type'] in potentials.require_hotspot_res:
+                     setting.update(hotspot_res_update)
+ 
+-        self.potentials_to_apply = self.initialize_all_potentials(setting_list)
++        self.potentials_to_apply, self.potentials_to_apply_seq = self.initialize_all_potentials(setting_list)
+         self.T = diffuser_config.T
+-        
++
+     def is_empty(self):
+         '''
+             Check whether this instance of PotentialManager actually contains any potentials
+@@ -127,6 +123,13 @@ class PotentialManager:
+ 
+         return len(self.potentials_to_apply) == 0
+ 
++    def is_empty_seq(self):
++        '''
++            Same but for sequence
++        '''
++
++        return len(self.potentials_to_apply_seq) == 0
++
+     def parse_potential_string(self, potstr):
+         '''
+             Parse a single entry in the list of potentials to be run to a dictionary of settings for that potential.
+@@ -135,7 +138,7 @@ class PotentialManager:
+             'setting1:val1,setting2:val2,setting3:val3' -> {setting1:val1,setting2:val2,setting3:val3}
+         '''
+ 
+-        setting_dict = {entry.split(':')[0]:entry.split(':')[1] for entry in potstr.split(',')}
++        setting_dict = {entry.split(':')[0]: entry.split(':')[1] for entry in potstr.split(',')}
+ 
+         for key in setting_dict:
+             if not key == 'type': setting_dict[key] = float(setting_dict[key])
+@@ -149,27 +152,29 @@ class PotentialManager:
+         '''
+ 
+         to_apply = []
++        to_apply_seq = []
+ 
+         for potential_dict in setting_list:
+-            assert(potential_dict['type'] in potentials.implemented_potentials), f'potential with name: {potential_dict["type"]} is not one of the implemented potentials: {potentials.implemented_potentials.keys()}'
+-
++            assert (potential_dict[
++                        'type'] in potentials.implemented_potentials), f'potential with name: {potential_dict["type"]} is not one of the implemented potentials: {potentials.implemented_potentials.keys()}'
+             kwargs = {k: potential_dict[k] for k in potential_dict.keys() - {'type'}}
+ 
+             # symmetric oligomer contact potential args
+             if self.inference_config.symmetry:
+-
+-                num_chains = calc_nchains(symbol=self.inference_config.symmetry, components=1) # hard code 1 for now 
+-                contact_kwargs={'nchain':num_chains,
+-                                'intra_all':self.potentials_config.olig_intra_all,
+-                                'inter_all':self.potentials_config.olig_inter_all,
+-                                'contact_string':self.potentials_config.olig_custom_contact }
++                num_chains = calc_nchains(symbol=self.inference_config.symmetry, components=1)  # hard code 1 for now
++                contact_kwargs = {'nchain': num_chains,
++                                  'intra_all': self.potentials_config.olig_intra_all,
++                                  'inter_all': self.potentials_config.olig_inter_all,
++                                  'contact_string': self.potentials_config.olig_custom_contact}
+                 contact_matrix = make_contact_matrix(**contact_kwargs)
+-                kwargs.update({'contact_matrix':contact_matrix})
+-
++                kwargs.update({'contact_matrix': contact_matrix})
+ 
+-            to_apply.append( potentials.implemented_potentials[potential_dict['type']](**kwargs) )
++            if potential_dict['type'] in potentials.require_seq:
++                to_apply_seq.append(potentials.implemented_potentials[potential_dict['type']](**kwargs))
++            else:
++                to_apply.append(potentials.implemented_potentials[potential_dict['type']](**kwargs))
+ 
+-        return to_apply
++        return to_apply, to_apply_seq
+ 
+     def compute_all_potentials(self, xyz):
+         '''
+@@ -181,32 +186,68 @@ class PotentialManager:
+ 
+         return torch.sum(potential_stack, dim=0)
+ 
++    def compute_all_potentials_seq(self, xyz, seq):
++        '''
++            Same as compute_all_potentials, but for potential, using sequence
++        '''
++
++        potential_list = [potential.compute(xyz, seq) for potential in self.potentials_to_apply_seq]
++        potential_stack = torch.stack(potential_list, dim=0)
++
++        return torch.sum(potential_stack, dim=0)
++
+     def get_guide_scale(self, t):
+         '''
+         Given a timestep and a decay type, get the appropriate scale factor to use for applying guiding potentials
+-        
++
+         Inputs:
+-        
++
+             t (int, required):          The current timestep
+-        
++
+         Output:
+-        
++
+             scale (int):                The scale factor to use for applying guiding potentials
+-        
++
+         '''
+-        
++
+         implemented_decay_types = {
+-                'constant': lambda t: self.guide_scale,
+-                # Linear interpolation with y2: 0, y1: guide_scale, x2: 0, x1: T, x: t
+-                'linear'  : lambda t: t/self.T * self.guide_scale,
+-                'quadratic' : lambda t: t**2/self.T**2 * self.guide_scale,
+-                'cubic' : lambda t: t**3/self.T**3
++            'constant': lambda t: self.guide_scale,
++            # Linear interpolation with y2: 0, y1: guide_scale, x2: 0, x1: T, x: t
++            'linear': lambda t: t / self.T * self.guide_scale,
++            'quadratic': lambda t: t ** 2 / self.T ** 2 * self.guide_scale,
++            'cubic': lambda t: t ** 3 / self.T ** 3 * self.guide_scale
+         }
+-        
++
+         if self.guide_decay not in implemented_decay_types:
+-            sys.exit(f'decay_type must be one of {implemented_decay_types.keys()}. Received decay_type={self.guide_decay}. Exiting.')
+-        
++            sys.exit(
++                f'decay_type must be one of {implemented_decay_types.keys()}. Received decay_type={self.guide_decay}. Exiting.')
++
+         return implemented_decay_types[self.guide_decay](t)
+ 
++    def get_guide_scale_seq(self, t):
++        '''
++        Given a timestep, get the appropriate scale factor to use for applying guiding potentials with sequence
++
++        Inputs:
++
++            t (int, required):          The current timestep
++
++        Output:
++
++            scale (int):                The scale factor to use for applying guiding potentials
++
++        '''
++
++        implemented_decay_types = {
++            'constant': lambda t: self.guide_scale,
++            # Linear interpolation with y2: 0, y1: guide_scale, x2: 0, x1: T, x: t
++            'linear': lambda t: (1 - t / self.T) * self.guide_scale,
++            'quadratic': lambda t: (1 - t ** 2 / self.T ** 2) * self.guide_scale,
++            'cubic': lambda t: (1 - t ** 3 / self.T ** 3) * self.guide_scale
++        }
++
++        if self.guide_decay not in implemented_decay_types:
++            sys.exit(
++                f'decay_type must be one of {implemented_decay_types.keys()}. Received decay_type={self.guide_decay}. Exiting.')
+ 
+-        
++        return implemented_decay_types[self.guide_decay](t)
+\ No newline at end of file
+diff --git a/potentials/potentials.py b/potentials/potentials.py
+index ba06367..ae3828f 100644
+--- a/potentials/potentials.py
++++ b/potentials/potentials.py
+@@ -1,230 +1,220 @@
+ import torch
+-import numpy as np 
++import numpy as np
+ from util import generate_Cbeta
+ 
++
+ class Potential:
+     '''
+-        Interface class that defines the functions a potential must implement
+-    '''
++      Interface class that defines the functions a potential must implement
++  '''
+ 
+     def compute(self, xyz):
+         '''
+-            Given the current structure of the model prediction, return the current
+-            potential as a PyTorch tensor with a single entry
+-
+-            Args:
+-                xyz (torch.tensor, size: [L,27,3]: The current coordinates of the sample
+-            
+-            Returns:
+-                potential (torch.tensor, size: [1]): A potential whose value will be MAXIMIZED
+-                                                     by taking a step along it's gradient
+-        '''
++        Given the current structure of the model prediction, return the current
++        potential as a PyTorch tensor with a single entry
++
++        Args:
++            xyz (torch.tensor, size: [L,27,3]: The current coordinates of the sample
++
++        Returns:
++            potential (torch.tensor, size: [1]): A potential whose value will be MAXIMIZED
++                                                 by taking a step along it's gradient
++    '''
+         raise NotImplementedError('Potential compute function was not overwritten')
+ 
++
+ class monomer_ROG(Potential):
+     '''
+-        Radius of Gyration potential for encouraging monomer compactness
++      Radius of Gyration potential for encouraging monomer compactness
+ 
+-        Written by DJ and refactored into a class by NRB
+-    '''
++      Written by DJ and refactored into a class by NRB
++  '''
+ 
+     def __init__(self, weight=1, min_dist=15):
+-
+-        self.weight   = weight
++        self.weight = weight
+         self.min_dist = min_dist
+ 
+     def compute(self, xyz):
+-        Ca = xyz[:,1] # [L,3]
++        Ca = xyz[:, 1]  # [L,3]
+ 
+-        centroid = torch.mean(Ca, dim=0, keepdim=True) # [1,3]
++        centroid = torch.mean(Ca, dim=0, keepdim=True)  # [1,3]
+ 
+-        dgram = torch.cdist(Ca[None,...].contiguous(), centroid[None,...].contiguous(), p=2) # [1,L,1,3]
++        dgram = torch.cdist(Ca[None, ...].contiguous(), centroid[None, ...].contiguous(), p=2)  # [1,L,1,3]
+ 
+-        dgram = torch.maximum(self.min_dist * torch.ones_like(dgram.squeeze(0)), dgram.squeeze(0)) # [L,1,3]
++        dgram = torch.maximum(self.min_dist * torch.ones_like(dgram.squeeze(0)), dgram.squeeze(0))  # [L,1,3]
+ 
+-        rad_of_gyration = torch.sqrt( torch.sum(torch.square(dgram)) / Ca.shape[0] ) # [1]
++        rad_of_gyration = torch.sqrt(torch.sum(torch.square(dgram)) / Ca.shape[0])  # [1]
+ 
+         return -1 * self.weight * rad_of_gyration
+ 
++
+ class binder_ROG(Potential):
+     '''
+-        Radius of Gyration potential for encouraging binder compactness
++      Radius of Gyration potential for encouraging binder compactness
+ 
+-        Author: NRB
+-    '''
++      Author: NRB
++  '''
+ 
+     def __init__(self, binderlen, weight=1, min_dist=15):
+-
+         self.binderlen = binderlen
+-        self.min_dist  = min_dist
+-        self.weight    = weight
++        self.min_dist = min_dist
++        self.weight = weight
+ 
+     def compute(self, xyz):
+-        
+         # Only look at binder residues
+-        Ca = xyz[:self.binderlen,1] # [Lb,3]
++        Ca = xyz[:self.binderlen, 1]  # [Lb,3]
+ 
+-        centroid = torch.mean(Ca, dim=0, keepdim=True) # [1,3]
++        centroid = torch.mean(Ca, dim=0, keepdim=True)  # [1,3]
+ 
+         # cdist needs a batch dimension - NRB
+-        dgram = torch.cdist(Ca[None,...].contiguous(), centroid[None,...].contiguous(), p=2) # [1,Lb,1,3]
++        dgram = torch.cdist(Ca[None, ...].contiguous(), centroid[None, ...].contiguous(), p=2)  # [1,Lb,1,3]
+ 
+-        dgram = torch.maximum(self.min_dist * torch.ones_like(dgram.squeeze(0)), dgram.squeeze(0)) # [Lb,1,3]
++        dgram = torch.maximum(self.min_dist * torch.ones_like(dgram.squeeze(0)), dgram.squeeze(0))  # [Lb,1,3]
+ 
+-        rad_of_gyration = torch.sqrt( torch.sum(torch.square(dgram)) / Ca.shape[0] ) # [1]
++        rad_of_gyration = torch.sqrt(torch.sum(torch.square(dgram)) / Ca.shape[0])  # [1]
+ 
+         return -1 * self.weight * rad_of_gyration
+ 
+ 
+ class dimer_ROG(Potential):
+     '''
+-        Radius of Gyration potential for encouraging compactness of both monomers when designing dimers
++      Radius of Gyration potential for encouraging compactness of both monomers when designing dimers
+ 
+-        Author: PV
+-    '''
++      Author: PV
++  '''
+ 
+     def __init__(self, binderlen, weight=1, min_dist=15):
+-
+         self.binderlen = binderlen
+-        self.min_dist  = min_dist
+-        self.weight    = weight
++        self.min_dist = min_dist
++        self.weight = weight
+ 
+     def compute(self, xyz):
+-
+         # Only look at monomer 1 residues
+-        Ca_m1 = xyz[:self.binderlen,1] # [Lb,3]
+-        
++        Ca_m1 = xyz[:self.binderlen, 1]  # [Lb,3]
++
+         # Only look at monomer 2 residues
+-        Ca_m2 = xyz[self.binderlen:,1] # [Lb,3]
++        Ca_m2 = xyz[self.binderlen:, 1]  # [Lb,3]
+ 
+-        centroid_m1 = torch.mean(Ca_m1, dim=0, keepdim=True) # [1,3]
+-        centroid_m2 = torch.mean(Ca_m1, dim=0, keepdim=True) # [1,3]
++        centroid_m1 = torch.mean(Ca_m1, dim=0, keepdim=True)  # [1,3]
++        centroid_m2 = torch.mean(Ca_m1, dim=0, keepdim=True)  # [1,3]
+ 
+         # cdist needs a batch dimension - NRB
+-        #This calculates RoG for Monomer 1
+-        dgram_m1 = torch.cdist(Ca_m1[None,...].contiguous(), centroid_m1[None,...].contiguous(), p=2) # [1,Lb,1,3]
+-        dgram_m1 = torch.maximum(self.min_dist * torch.ones_like(dgram_m1.squeeze(0)), dgram_m1.squeeze(0)) # [Lb,1,3]
+-        rad_of_gyration_m1 = torch.sqrt( torch.sum(torch.square(dgram_m1)) / Ca_m1.shape[0] ) # [1]
++        # This calculates RoG for Monomer 1
++        dgram_m1 = torch.cdist(Ca_m1[None, ...].contiguous(), centroid_m1[None, ...].contiguous(), p=2)  # [1,Lb,1,3]
++        dgram_m1 = torch.maximum(self.min_dist * torch.ones_like(dgram_m1.squeeze(0)), dgram_m1.squeeze(0))  # [Lb,1,3]
++        rad_of_gyration_m1 = torch.sqrt(torch.sum(torch.square(dgram_m1)) / Ca_m1.shape[0])  # [1]
+ 
+         # cdist needs a batch dimension - NRB
+-        #This calculates RoG for Monomer 2
+-        dgram_m2 = torch.cdist(Ca_m2[None,...].contiguous(), centroid_m2[None,...].contiguous(), p=2) # [1,Lb,1,3]
+-        dgram_m2 = torch.maximum(self.min_dist * torch.ones_like(dgram_m2.squeeze(0)), dgram_m2.squeeze(0)) # [Lb,1,3]
+-        rad_of_gyration_m2 = torch.sqrt( torch.sum(torch.square(dgram_m2)) / Ca_m2.shape[0] ) # [1]
++        # This calculates RoG for Monomer 2
++        dgram_m2 = torch.cdist(Ca_m2[None, ...].contiguous(), centroid_m2[None, ...].contiguous(), p=2)  # [1,Lb,1,3]
++        dgram_m2 = torch.maximum(self.min_dist * torch.ones_like(dgram_m2.squeeze(0)), dgram_m2.squeeze(0))  # [Lb,1,3]
++        rad_of_gyration_m2 = torch.sqrt(torch.sum(torch.square(dgram_m2)) / Ca_m2.shape[0])  # [1]
++
++        # Potential value is the average of both radii of gyration (is avg. the best way to do this?)
++        return -1 * self.weight * (rad_of_gyration_m1 + rad_of_gyration_m2) / 2
+ 
+-        #Potential value is the average of both radii of gyration (is avg. the best way to do this?)
+-        return -1 * self.weight * (rad_of_gyration_m1 + rad_of_gyration_m2)/2
+ 
+ class binder_ncontacts(Potential):
+     '''
+-        Differentiable way to maximise number of contacts within a protein
+-        
+-        Motivation is given here: https://www.plumed.org/doc-v2.7/user-doc/html/_c_o_o_r_d_i_n_a_t_i_o_n.html
++      Differentiable way to maximise number of contacts within a protein
+ 
+-    '''
++      Motivation is given here: https://www.plumed.org/doc-v2.7/user-doc/html/_c_o_o_r_d_i_n_a_t_i_o_n.html
+ 
+-    def __init__(self, binderlen, weight=1, r_0=8, d_0=4):
++  '''
+ 
++    def __init__(self, binderlen, weight=1, r_0=8, d_0=4):
+         self.binderlen = binderlen
+-        self.r_0       = r_0
+-        self.weight    = weight
+-        self.d_0       = d_0
++        self.r_0 = r_0
++        self.weight = weight
++        self.d_0 = d_0
+ 
+     def compute(self, xyz):
+-
+         # Only look at binder Ca residues
+-        Ca = xyz[:self.binderlen,1] # [Lb,3]
+-        
+-        #cdist needs a batch dimension - NRB
+-        dgram = torch.cdist(Ca[None,...].contiguous(), Ca[None,...].contiguous(), p=2) # [1,Lb,Lb]
++        Ca = xyz[:self.binderlen, 1]  # [Lb,3]
++
++        # cdist needs a batch dimension - NRB
++        dgram = torch.cdist(Ca[None, ...].contiguous(), Ca[None, ...].contiguous(), p=2)  # [1,Lb,Lb]
+         divide_by_r_0 = (dgram - self.d_0) / self.r_0
+-        numerator = torch.pow(divide_by_r_0,6)
+-        denominator = torch.pow(divide_by_r_0,12)
++        numerator = torch.pow(divide_by_r_0, 6)
++        denominator = torch.pow(divide_by_r_0, 12)
+         binder_ncontacts = (1 - numerator) / (1 - denominator)
+-        
++
+         print("BINDER CONTACTS:", binder_ncontacts.sum())
+-        #Potential value is the average of both radii of gyration (is avg. the best way to do this?)
++        # Potential value is the average of both radii of gyration (is avg. the best way to do this?)
+         return self.weight * binder_ncontacts.sum()
+ 
+-    
+-class dimer_ncontacts(Potential):
+ 
++class dimer_ncontacts(Potential):
+     '''
+-        Differentiable way to maximise number of contacts for two individual monomers in a dimer
+-        
+-        Motivation is given here: https://www.plumed.org/doc-v2.7/user-doc/html/_c_o_o_r_d_i_n_a_t_i_o_n.html
++      Differentiable way to maximise number of contacts for two individual monomers in a dimer
+ 
+-        Author: PV
+-    '''
++      Motivation is given here: https://www.plumed.org/doc-v2.7/user-doc/html/_c_o_o_r_d_i_n_a_t_i_o_n.html
+ 
++      Author: PV
++  '''
+ 
+     def __init__(self, binderlen, weight=1, r_0=8, d_0=4):
+-
+         self.binderlen = binderlen
+-        self.r_0       = r_0
+-        self.weight    = weight
+-        self.d_0       = d_0
++        self.r_0 = r_0
++        self.weight = weight
++        self.d_0 = d_0
+ 
+     def compute(self, xyz):
+-
+         # Only look at binder Ca residues
+-        Ca = xyz[:self.binderlen,1] # [Lb,3]
+-        #cdist needs a batch dimension - NRB
+-        dgram = torch.cdist(Ca[None,...].contiguous(), Ca[None,...].contiguous(), p=2) # [1,Lb,Lb]
++        Ca = xyz[:self.binderlen, 1]  # [Lb,3]
++        # cdist needs a batch dimension - NRB
++        dgram = torch.cdist(Ca[None, ...].contiguous(), Ca[None, ...].contiguous(), p=2)  # [1,Lb,Lb]
+         divide_by_r_0 = (dgram - self.d_0) / self.r_0
+-        numerator = torch.pow(divide_by_r_0,6)
+-        denominator = torch.pow(divide_by_r_0,12)
++        numerator = torch.pow(divide_by_r_0, 6)
++        denominator = torch.pow(divide_by_r_0, 12)
+         binder_ncontacts = (1 - numerator) / (1 - denominator)
+-        #Potential is the sum of values in the tensor
++        # Potential is the sum of values in the tensor
+         binder_ncontacts = binder_ncontacts.sum()
+ 
+         # Only look at target Ca residues
+-        Ca = xyz[self.binderlen:,1] # [Lb,3]
+-        dgram = torch.cdist(Ca[None,...].contiguous(), Ca[None,...].contiguous(), p=2) # [1,Lb,Lb]
++        Ca = xyz[self.binderlen:, 1]  # [Lb,3]
++        dgram = torch.cdist(Ca[None, ...].contiguous(), Ca[None, ...].contiguous(), p=2)  # [1,Lb,Lb]
+         divide_by_r_0 = (dgram - self.d_0) / self.r_0
+-        numerator = torch.pow(divide_by_r_0,6)
+-        denominator = torch.pow(divide_by_r_0,12)
++        numerator = torch.pow(divide_by_r_0, 6)
++        denominator = torch.pow(divide_by_r_0, 12)
+         target_ncontacts = (1 - numerator) / (1 - denominator)
+-        #Potential is the sum of values in the tensor
++        # Potential is the sum of values in the tensor
+         target_ncontacts = target_ncontacts.sum()
+-        
+-        print("DIMER NCONTACTS:", (binder_ncontacts+target_ncontacts)/2)
+-        #Returns average of n contacts withiin monomer 1 and monomer 2
+-        return self.weight * (binder_ncontacts+target_ncontacts)/2
+ 
+-class interface_ncontacts(Potential):
++        print("DIMER NCONTACTS:", (binder_ncontacts + target_ncontacts) / 2)
++        # Returns average of n contacts withiin monomer 1 and monomer 2
++        return self.weight * (binder_ncontacts + target_ncontacts) / 2
+ 
+-    '''
+-        Differentiable way to maximise number of contacts between binder and target
+-        
+-        Motivation is given here: https://www.plumed.org/doc-v2.7/user-doc/html/_c_o_o_r_d_i_n_a_t_i_o_n.html
+ 
+-        Author: PV
++class interface_ncontacts(Potential):
+     '''
++      Differentiable way to maximise number of contacts between binder and target
+ 
++      Motivation is given here: https://www.plumed.org/doc-v2.7/user-doc/html/_c_o_o_r_d_i_n_a_t_i_o_n.html
+ 
+-    def __init__(self, binderlen, weight=1, r_0=8, d_0=6):
++      Author: PV
++  '''
+ 
++    def __init__(self, binderlen, weight=1, r_0=8, d_0=6):
+         self.binderlen = binderlen
+-        self.r_0       = r_0
+-        self.weight    = weight
+-        self.d_0       = d_0
++        self.r_0 = r_0
++        self.weight = weight
++        self.d_0 = d_0
+ 
+     def compute(self, xyz):
+-
+         # Extract binder Ca residues
+-        Ca_b = xyz[:self.binderlen,1] # [Lb,3]
++        Ca_b = xyz[:self.binderlen, 1]  # [Lb,3]
+ 
+         # Extract target Ca residues
+-        Ca_t = xyz[self.binderlen:,1] # [Lt,3]
++        Ca_t = xyz[self.binderlen:, 1]  # [Lt,3]
+ 
+-        #cdist needs a batch dimension - NRB
+-        dgram = torch.cdist(Ca_b[None,...].contiguous(), Ca_t[None,...].contiguous(), p=2) # [1,Lb,Lt]
++        # cdist needs a batch dimension - NRB
++        dgram = torch.cdist(Ca_b[None, ...].contiguous(), Ca_t[None, ...].contiguous(), p=2)  # [1,Lb,Lt]
+         divide_by_r_0 = (dgram - self.d_0) / self.r_0
+-        numerator = torch.pow(divide_by_r_0,6)
+-        denominator = torch.pow(divide_by_r_0,12)
++        numerator = torch.pow(divide_by_r_0, 6)
++        denominator = torch.pow(divide_by_r_0, 12)
+         interface_ncontacts = (1 - numerator) / (1 - denominator)
+-        #Potential is the sum of values in the tensor
++        # Potential is the sum of values in the tensor
+         interface_ncontacts = interface_ncontacts.sum()
+ 
+         print("INTERFACE CONTACTS:", interface_ncontacts.sum())
+@@ -234,115 +224,112 @@ class interface_ncontacts(Potential):
+ 
+ class monomer_contacts(Potential):
+     '''
+-        Differentiable way to maximise number of contacts within a protein
++      Differentiable way to maximise number of contacts within a protein
+ 
+-        Motivation is given here: https://www.plumed.org/doc-v2.7/user-doc/html/_c_o_o_r_d_i_n_a_t_i_o_n.html
+-        Author: PV
++      Motivation is given here: https://www.plumed.org/doc-v2.7/user-doc/html/_c_o_o_r_d_i_n_a_t_i_o_n.html
++      Author: PV
+ 
+-        NOTE: This function sometimes produces NaN's -- added check in reverse diffusion for nan grads
+-    '''
++      NOTE: This function sometimes produces NaN's -- added check in reverse diffusion for nan grads
++  '''
+ 
+     def __init__(self, weight=1, r_0=8, d_0=2, eps=1e-6):
+-
+-        self.r_0       = r_0
+-        self.weight    = weight
+-        self.d_0       = d_0
+-        self.eps       = eps
++        self.r_0 = r_0
++        self.weight = weight
++        self.d_0 = d_0
++        self.eps = eps
+ 
+     def compute(self, xyz):
++        Ca = xyz[:, 1]  # [L,3]
+ 
+-        Ca = xyz[:,1] # [L,3]
+-
+-        #cdist needs a batch dimension - NRB
+-        dgram = torch.cdist(Ca[None,...].contiguous(), Ca[None,...].contiguous(), p=2) # [1,Lb,Lb]
++        # cdist needs a batch dimension - NRB
++        dgram = torch.cdist(Ca[None, ...].contiguous(), Ca[None, ...].contiguous(), p=2)  # [1,Lb,Lb]
+         divide_by_r_0 = (dgram - self.d_0) / self.r_0
+-        numerator = torch.pow(divide_by_r_0,6)
+-        denominator = torch.pow(divide_by_r_0,12)
++        numerator = torch.pow(divide_by_r_0, 6)
++        denominator = torch.pow(divide_by_r_0, 12)
+ 
+         ncontacts = (1 - numerator) / ((1 - denominator))
+ 
+-
+-        #Potential value is the average of both radii of gyration (is avg. the best way to do this?)
++        # Potential value is the average of both radii of gyration (is avg. the best way to do this?)
+         return self.weight * ncontacts.sum()
+ 
+ 
+ def make_contact_matrix(nchain, contact_string=None):
+     """
+-    Calculate a matrix of inter/intra chain contact indicators
+-    
+-    Parameters:
+-        nchain (int, required): How many chains are in this design 
+-        
+-        contact_str (str, optional): String denoting how to define contacts, comma delimited between pairs of chains
+-            '!' denotes repulsive, '&' denotes attractive
+-    """
+-    alphabet   = [a for a in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ']
+-    letter2num = {a:i for i,a in enumerate(alphabet)}
+-    
+-    contacts   = np.zeros((nchain,nchain))
+-    written    = np.zeros((nchain,nchain))
+-    
+-    contact_list = contact_string.split(',') 
++  Calculate a matrix of inter/intra chain contact indicators
++
++  Parameters:
++      nchain (int, required): How many chains are in this design
++
++      contact_str (str, optional): String denoting how to define contacts, comma delimited between pairs of chains
++          '!' denotes repulsive, '&' denotes attractive
++  """
++    alphabet = [a for a in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ']
++    letter2num = {a: i for i, a in enumerate(alphabet)}
++
++    contacts = np.zeros((nchain, nchain))
++    written = np.zeros((nchain, nchain))
++
++    contact_list = contact_string.split(',')
+     for c in contact_list:
+         if not len(c) == 3:
+             raise SyntaxError('Invalid contact(s) specification')
+ 
+-        i,j = letter2num[c[0]],letter2num[c[2]]
++        i, j = letter2num[c[0]], letter2num[c[2]]
+         symbol = c[1]
+-        
++
+         # denote contacting/repulsive
+-        assert symbol in ['!','&']
++        assert symbol in ['!', '&']
+         if symbol == '!':
+-            contacts[i,j] = -1
+-            contacts[j,i] = -1
++            contacts[i, j] = -1
++            contacts[j, i] = -1
+         else:
+-            contacts[i,j] = 1
+-            contacts[j,i] = 1
+-            
+-    return contacts 
++            contacts[i, j] = 1
++            contacts[j, i] = 1
++
++    return contacts
+ 
+ 
+ class olig_contacts(Potential):
+     """
+-    Applies PV's num contacts potential within/between chains in symmetric oligomers 
++  Applies PV's num contacts potential within/between chains in symmetric oligomers
+ 
+-    Author: DJ 
+-    """
++  Author: DJ
++  """
+ 
+-    def __init__(self, 
+-                 contact_matrix, 
+-                 weight_intra=1, 
++    def __init__(self,
++                 contact_matrix,
++                 weight_intra=1,
+                  weight_inter=1,
+                  r_0=8, d_0=2):
+         """
+-        Parameters:
+-            chain_lengths (list, required): List of chain lengths, length is (Nchains)
++    Parameters:
++        chain_lengths (list, required): List of chain lengths, length is (Nchains)
+ 
+-            contact_matrix (torch.tensor/np.array, required): 
+-                square matrix of shape (Nchains,Nchains) whose (i,j) enry represents 
+-                attractive (1), repulsive (-1), or non-existent (0) contact potentials 
+-                between chains in the complex
++        contact_matrix (torch.tensor/np.array, required):
++            square matrix of shape (Nchains,Nchains) whose (i,j) enry represents
++            attractive (1), repulsive (-1), or non-existent (0) contact potentials
++            between chains in the complex
+ 
+-            weight (int/float, optional): Scaling/weighting factor
+-        """
++        weight (int/float, optional): Scaling/weighting factor
++    """
+         self.contact_matrix = contact_matrix
+-        self.weight_intra = weight_intra 
+-        self.weight_inter = weight_inter 
++        self.weight_intra = weight_intra
++        self.weight_inter = weight_inter
+         self.r_0 = r_0
+         self.d_0 = d_0
+ 
+-        # check contact matrix only contains valid entries 
+-        assert all([i in [-1,0,1] for i in contact_matrix.flatten()]), 'Contact matrix must contain only 0, 1, or -1 in entries'
+-        # assert the matrix is square and symmetric 
+-        shape = contact_matrix.shape 
+-        assert len(shape) == 2 
++        # check contact matrix only contains valid entries
++        assert all([i in [-1, 0, 1] for i in
++                    contact_matrix.flatten()]), 'Contact matrix must contain only 0, 1, or -1 in entries'
++        # assert the matrix is square and symmetric
++        shape = contact_matrix.shape
++        assert len(shape) == 2
+         assert shape[0] == shape[1]
+         for i in range(shape[0]):
+             for j in range(shape[1]):
+-                assert contact_matrix[i,j] == contact_matrix[j,i]
+-        self.nchain=shape[0]
++                assert contact_matrix[i, j] == contact_matrix[j, i]
++        self.nchain = shape[0]
+ 
+-         
+     #   self._compute_chain_indices()
+ 
+     # def _compute_chain_indices(self):
+@@ -352,154 +339,158 @@ class olig_contacts(Potential):
+     #     for l in self.chain_lengths:
+     #         indices.append(torch.arange(start,start+l))
+     #         start += l
+-    #     self.indices = indices 
++    #     self.indices = indices
+ 
+-    def _get_idx(self,i,L):
++    def _get_idx(self, i, L):
+         """
+-        Returns the zero-indexed indices of the residues in chain i
+-        """
+-        assert L%self.nchain == 0
+-        Lchain = L//self.nchain
+-        return i*Lchain + torch.arange(Lchain)
+-
++    Returns the zero-indexed indices of the residues in chain i
++    """
++        assert L % self.nchain == 0
++        Lchain = L // self.nchain
++        return i * Lchain + torch.arange(Lchain)
+ 
+     def compute(self, xyz):
+         """
+-        Iterate through the contact matrix, compute contact potentials between chains that need it,
+-        and negate contacts for any 
+-        """
++    Iterate through the contact matrix, compute contact potentials between chains that need it,
++    and negate contacts for any
++    """
+         L = xyz.shape[0]
+ 
+         all_contacts = 0
+         start = 0
+         for i in range(self.nchain):
+             for j in range(self.nchain):
+-                # only compute for upper triangle, disregard zeros in contact matrix 
+-                if (i <= j) and (self.contact_matrix[i,j] != 0):
++                # only compute for upper triangle, disregard zeros in contact matrix
++                if (i <= j) and (self.contact_matrix[i, j] != 0):
++                    # get the indices for these two chains
++                    idx_i = self._get_idx(i, L)
++                    idx_j = self._get_idx(j, L)
+ 
+-                    # get the indices for these two chains 
+-                    idx_i = self._get_idx(i,L)
+-                    idx_j = self._get_idx(j,L)
++                    Ca_i = xyz[idx_i, 1]  # slice out crds for this chain
++                    Ca_j = xyz[idx_j, 1]  # slice out crds for that chain
++                    dgram = torch.cdist(Ca_i[None, ...].contiguous(), Ca_j[None, ...].contiguous(), p=2)  # [1,Lb,Lb]
+ 
+-                    Ca_i = xyz[idx_i,1]  # slice out crds for this chain 
+-                    Ca_j = xyz[idx_j,1]  # slice out crds for that chain 
+-                    dgram           = torch.cdist(Ca_i[None,...].contiguous(), Ca_j[None,...].contiguous(), p=2) # [1,Lb,Lb]
++                    divide_by_r_0 = (dgram - self.d_0) / self.r_0
++                    numerator = torch.pow(divide_by_r_0, 6)
++                    denominator = torch.pow(divide_by_r_0, 12)
++                    ncontacts = (1 - numerator) / (1 - denominator)
+ 
+-                    divide_by_r_0   = (dgram - self.d_0) / self.r_0
+-                    numerator       = torch.pow(divide_by_r_0,6)
+-                    denominator     = torch.pow(divide_by_r_0,12)
+-                    ncontacts       = (1 - numerator) / (1 - denominator)
++                    # weight, don't double count intra
++                    scalar = (i == j) * self.weight_intra / 2 + (i != j) * self.weight_inter
+ 
+-                    # weight, don't double count intra 
+-                    scalar = (i==j)*self.weight_intra/2 + (i!=j)*self.weight_inter
++                    #                 contacts              attr/repuls          relative weights
++                    all_contacts += ncontacts.sum() * self.contact_matrix[i, j] * scalar
+ 
+-                    #                 contacts              attr/repuls          relative weights 
+-                    all_contacts += ncontacts.sum() * self.contact_matrix[i,j] * scalar 
++        return all_contacts
+ 
+-        return all_contacts 
+-                    
+ 
+ class olig_intra_contacts(Potential):
+     """
+-    Applies PV's num contacts potential for each chain individually in an oligomer design 
++  Applies PV's num contacts potential for each chain individually in an oligomer design
+ 
+-    Author: DJ 
+-    """
++  Author: DJ
++  """
+ 
+     def __init__(self, chain_lengths, weight=1):
+         """
+-        Parameters:
+-
+-            chain_lengths (list, required): Ordered list of chain lengths 
++    Parameters:
+ 
+-            weight (int/float, optional): Scaling/weighting factor
+-        """
+-        self.chain_lengths = chain_lengths 
+-        self.weight = weight 
++        chain_lengths (list, required): Ordered list of chain lengths
+ 
++        weight (int/float, optional): Scaling/weighting factor
++    """
++        self.chain_lengths = chain_lengths
++        self.weight = weight
+ 
+     def compute(self, xyz):
+         """
+-        Computes intra-chain num contacts potential
+-        """
++    Computes intra-chain num contacts potential
++    """
+         assert sum(self.chain_lengths) == xyz.shape[0], 'given chain lengths do not match total protein length'
+ 
+         all_contacts = 0
+         start = 0
+         for Lc in self.chain_lengths:
+-            Ca = xyz[start:start+Lc]  # slice out crds for this chain 
+-            dgram = torch.cdist(Ca[None,...].contiguous(), Ca[None,...].contiguous(), p=2) # [1,Lb,Lb]
++            Ca = xyz[start:start + Lc]  # slice out crds for this chain
++            dgram = torch.cdist(Ca[None, ...].contiguous(), Ca[None, ...].contiguous(), p=2)  # [1,Lb,Lb]
+             divide_by_r_0 = (dgram - self.d_0) / self.r_0
+-            numerator = torch.pow(divide_by_r_0,6)
+-            denominator = torch.pow(divide_by_r_0,12)
++            numerator = torch.pow(divide_by_r_0, 6)
++            denominator = torch.pow(divide_by_r_0, 12)
+             ncontacts = (1 - numerator) / (1 - denominator)
+ 
+-            # add contacts for this chain to all contacts 
++            # add contacts for this chain to all contacts
+             all_contacts += ncontacts.sum()
+ 
+-            # increment the start to be at the next chain 
+-            start += Lc 
+-
++            # increment the start to be at the next chain
++            start += Lc
+ 
+         return self.weight * all_contacts
+ 
+-def get_damped_lj(r_min, r_lin,p1=6,p2=12):
+-    
++
++def get_damped_lj(r_min, r_lin, p1=6, p2=12):
+     y_at_r_lin = lj(r_lin, r_min, p1, p2)
+-    ydot_at_r_lin = lj_grad(r_lin, r_min,p1,p2)
+-    
++    ydot_at_r_lin = lj_grad(r_lin, r_min, p1, p2)
++
+     def inner(dgram):
+-        return (dgram < r_lin) * (ydot_at_r_lin * (dgram - r_lin) + y_at_r_lin) + (dgram >= r_lin) * lj(dgram, r_min, p1, p2)
++        return (dgram < r_lin) * (ydot_at_r_lin * (dgram - r_lin) + y_at_r_lin) + (dgram >= r_lin) * lj(dgram, r_min,
++                                                                                                        p1, p2)
++
+     return inner
+ 
+-def lj(dgram, r_min,p1=6, p2=12):
+-    return 4 * ((r_min / (2**(1/p1) * dgram))**p2 - (r_min / (2**(1/p1) * dgram))**p1)
+ 
+-def lj_grad(dgram, r_min,p1=6,p2=12):
+-    return -p2 * r_min**p1*(r_min**p1-dgram**p1) / (dgram**(p2+1))
++def lj(dgram, r_min, p1=6, p2=12):
++    return 4 * ((r_min / (2 ** (1 / p1) * dgram)) ** p2 - (r_min / (2 ** (1 / p1) * dgram)) ** p1)
++
++
++def lj_grad(dgram, r_min, p1=6, p2=12):
++    return -p2 * r_min ** p1 * (r_min ** p1 - dgram ** p1) / (dgram ** (p2 + 1))
++
+ 
+ def mask_expand(mask, n=1):
+     mask_out = mask.clone()
+     assert mask.ndim == 1
+     for i in torch.where(mask)[0]:
+-        for j in range(i-n, i+n+1):
++        for j in range(i - n, i + n + 1):
+             if j >= 0 and j < len(mask):
+                 mask_out[j] = True
+     return mask_out
+ 
++
+ def contact_energy(dgram, d_0, r_0):
+     divide_by_r_0 = (dgram - d_0) / r_0
+-    numerator = torch.pow(divide_by_r_0,6)
+-    denominator = torch.pow(divide_by_r_0,12)
+-    
++    numerator = torch.pow(divide_by_r_0, 6)
++    denominator = torch.pow(divide_by_r_0, 12)
++
+     ncontacts = (1 - numerator) / ((1 - denominator)).float()
+     return - ncontacts
+ 
++
+ def poly_repulse(dgram, r, slope, p=1):
+-    a = slope / (p * r**(p-1))
++    a = slope / (p * r ** (p - 1))
+ 
+-    return (dgram < r) * a * torch.abs(r - dgram)**p * slope
++    return (dgram < r) * a * torch.abs(r - dgram) ** p * slope
+ 
+-#def only_top_n(dgram
++
++# def only_top_n(dgram
+ 
+ 
+ class substrate_contacts(Potential):
+     '''
+-    Implicitly models a ligand with an attractive-repulsive potential.
+-    '''
++  Implicitly models a ligand with an attractive-repulsive potential.
++  '''
+ 
+     def __init__(self, weight=1, r_0=8, d_0=2, s=1, eps=1e-6, rep_r_0=5, rep_s=2, rep_r_min=1):
+ 
+-        self.r_0       = r_0
+-        self.weight    = weight
+-        self.d_0       = d_0
+-        self.eps       = eps
+-        
++        self.r_0 = r_0
++        self.weight = weight
++        self.d_0 = d_0
++        self.eps = eps
++
+         # motif frame coordinates
+         # NOTE: these probably need to be set after sample_init() call, because the motif sequence position in design must be known
+-        self.motif_frame = None # [4,3] xyz coordinates from 4 atoms of input motif
+-        self.motif_mapping = None # list of tuples giving positions of above atoms in design [(resi, atom_idx)]
+-        self.motif_substrate_atoms = None # xyz coordinates of substrate from input motif
++        self.motif_frame = None  # [4,3] xyz coordinates from 4 atoms of input motif
++        self.motif_mapping = None  # list of tuples giving positions of above atoms in design [(resi, atom_idx)]
++        self.motif_substrate_atoms = None  # xyz coordinates of substrate from input motif
+         r_min = 2
+         self.energies = []
+         self.energies.append(lambda dgram: s * contact_energy(torch.min(dgram, dim=-1)[0], d_0, r_0))
+@@ -508,31 +499,31 @@ class substrate_contacts(Potential):
+         else:
+             self.energies.append(lambda dgram: poly_repulse(dgram, rep_r_0, rep_s, p=1.5))
+ 
+-
+     def compute(self, xyz):
+-        
++
+         # First, get random set of atoms
+         # This operates on self.xyz_motif, which is assigned to this class in the model runner (for horrible plumbing reasons)
+         self._grab_motif_residues(self.xyz_motif)
+-        
++
+         # for checking affine transformation is corect
+-        first_distance = torch.sqrt(torch.sqrt(torch.sum(torch.square(self.motif_substrate_atoms[0] - self.motif_frame[0]), dim=-1))) 
++        first_distance = torch.sqrt(
++            torch.sqrt(torch.sum(torch.square(self.motif_substrate_atoms[0] - self.motif_frame[0]), dim=-1)))
+ 
+         # grab the coordinates of the corresponding atoms in the new frame using mapping
+         res = torch.tensor([k[0] for k in self.motif_mapping])
+         atoms = torch.tensor([k[1] for k in self.motif_mapping])
+-        new_frame = xyz[self.diffusion_mask][res,atoms,:]
++        new_frame = xyz[self.diffusion_mask][res, atoms, :]
+         # calculate affine transformation matrix and translation vector b/w new frame and motif frame
+         A, t = self._recover_affine(self.motif_frame, new_frame)
+         # apply affine transformation to substrate atoms
+-        substrate_atoms = torch.mm(A, self.motif_substrate_atoms.transpose(0,1)).transpose(0,1) + t
++        substrate_atoms = torch.mm(A, self.motif_substrate_atoms.transpose(0, 1)).transpose(0, 1) + t
+         second_distance = torch.sqrt(torch.sqrt(torch.sum(torch.square(new_frame[0] - substrate_atoms[0]), dim=-1)))
+-        assert abs(first_distance - second_distance) < 0.01, "Alignment seems to be bad" 
++        assert abs(first_distance - second_distance) < 0.01, "Alignment seems to be bad"
+         diffusion_mask = mask_expand(self.diffusion_mask, 1)
+         Ca = xyz[~diffusion_mask, 1]
+ 
+-        #cdist needs a batch dimension - NRB
+-        dgram = torch.cdist(Ca[None,...].contiguous(), substrate_atoms.float()[None], p=2)[0] # [Lb,Lb]
++        # cdist needs a batch dimension - NRB
++        dgram = torch.cdist(Ca[None, ...].contiguous(), substrate_atoms.float()[None], p=2)[0]  # [Lb,Lb]
+ 
+         all_energies = []
+         for i, energy_fn in enumerate(self.energies):
+@@ -540,194 +531,392 @@ class substrate_contacts(Potential):
+             all_energies.append(energy.sum())
+         return - self.weight * sum(all_energies)
+ 
+-        #Potential value is the average of both radii of gyration (is avg. the best way to do this?)
++        # Potential value is the average of both radii of gyration (is avg. the best way to do this?)
+         return self.weight * ncontacts.sum()
+ 
+-    def _recover_affine(self,frame1, frame2):
+-        """
+-        Uses Simplex Affine Matrix (SAM) formula to recover affine transform between two sets of 4 xyz coordinates
+-        See: https://www.researchgate.net/publication/332410209_Beginner%27s_guide_to_mapping_simplexes_affinely
+-
+-        Args: 
+-        frame1 - 4 coordinates from starting frame [4,3]
+-        frame2 - 4 coordinates from ending frame [4,3]
+-        
+-        Outputs:
+-        A - affine transformation matrix from frame1->frame2
+-        t - affine translation vector from frame1->frame2
++    def _recover_affine(self, frame1, frame2):
+         """
++    Uses Simplex Affine Matrix (SAM) formula to recover affine transform between two sets of 4 xyz coordinates
++    See: https://www.researchgate.net/publication/332410209_Beginner%27s_guide_to_mapping_simplexes_affinely
++
++    Args:
++    frame1 - 4 coordinates from starting frame [4,3]
++    frame2 - 4 coordinates from ending frame [4,3]
++
++    Outputs:
++    A - affine transformation matrix from frame1->frame2
++    t - affine translation vector from frame1->frame2
++    """
+ 
+         l = len(frame1)
+         # construct SAM denominator matrix
+         B = torch.vstack([frame1.T, torch.ones(l)])
+-        D = 1.0 / torch.linalg.det(B) # SAM denominator
++        D = 1.0 / torch.linalg.det(B)  # SAM denominator
+ 
+-        M = torch.zeros((3,4), dtype=torch.float64)
++        M = torch.zeros((3, 4), dtype=torch.float64)
+         for i, R in enumerate(frame2.T):
+             for j in range(l):
+                 num = torch.vstack([R, B])
+                 # make SAM numerator matrix
+-                num = torch.cat((num[:j+1],num[j+2:])) # make numerator matrix
++                num = torch.cat((num[:j + 1], num[j + 2:]))  # make numerator matrix
+                 # calculate SAM entry
+-                M[i][j] = (-1)**j * D * torch.linalg.det(num)
++                M[i][j] = (-1) ** j * D * torch.linalg.det(num)
+ 
+-        A, t = torch.hsplit(M, [l-1])
+-        t = t.transpose(0,1)
++        A, t = torch.hsplit(M, [l - 1])
++        t = t.transpose(0, 1)
+         return A, t
+ 
+     def _grab_motif_residues(self, xyz) -> None:
+         """
+-        Grabs 4 atoms in the motif.
+-        Currently random subset of Ca atoms if the motif is >= 4 residues, or else 4 random atoms from a single residue
+-        """
++    Grabs 4 atoms in the motif.
++    Currently random subset of Ca atoms if the motif is >= 4 residues, or else 4 random atoms from a single residue
++    """
+         idx = torch.arange(self.diffusion_mask.shape[0])
+         idx = idx[self.diffusion_mask].float()
+         if torch.sum(self.diffusion_mask) >= 4:
+             rand_idx = torch.multinomial(idx, 4).long()
+             # get Ca atoms
+             self.motif_frame = xyz[rand_idx, 1]
+-            self.motif_mapping = [(i,1) for i in rand_idx]
++            self.motif_mapping = [(i, 1) for i in rand_idx]
+         else:
+             rand_idx = torch.multinomial(idx, 1).long()
+-            self.motif_frame = xyz[rand_idx[0],:4]
++            self.motif_frame = xyz[rand_idx[0], :4]
+             self.motif_mapping = [(rand_idx, i) for i in range(4)]
+ 
++
+ class binder_distance_ReLU(Potential):
+     '''
+-        Given the current coordinates of the diffusion trajectory, calculate a potential that is the distance between each residue
+-        and the closest target residue.
++      Given the current coordinates of the diffusion trajectory, calculate a potential that is the distance between each residue
++      and the closest target residue.
+ 
+-        This potential is meant to encourage the binder to interact with a certain subset of residues on the target that 
+-        define the binding site.
++      This potential is meant to encourage the binder to interact with a certain subset of residues on the target that
++      define the binding site.
+ 
+-        Author: NRB
+-    '''
++      Author: NRB
++  '''
+ 
+     def __init__(self, binderlen, hotspot_res, weight=1, min_dist=15, use_Cb=False):
+ 
+-        self.binderlen   = binderlen
++        self.binderlen = binderlen
+         self.hotspot_res = [res + binderlen for res in hotspot_res]
+-        self.weight      = weight
+-        self.min_dist    = min_dist
+-        self.use_Cb      = use_Cb
++        self.weight = weight
++        self.min_dist = min_dist
++        self.use_Cb = use_Cb
+ 
+     def compute(self, xyz):
+-        binder = xyz[:self.binderlen,:,:] # (Lb,27,3)
+-        target = xyz[self.hotspot_res,:,:] # (N,27,3)
++        binder = xyz[:self.binderlen, :, :]  # (Lb,27,3)
++        target = xyz[self.hotspot_res, :, :]  # (N,27,3)
+ 
+         if self.use_Cb:
+-            N  = binder[:,0]
+-            Ca = binder[:,1]
+-            C  = binder[:,2]
++            N = binder[:, 0]
++            Ca = binder[:, 1]
++            C = binder[:, 2]
+ 
+-            Cb = generate_Cbeta(N,Ca,C) # (Lb,3)
++            Cb = generate_Cbeta(N, Ca, C)  # (Lb,3)
+ 
+-            N_t  = target[:,0]
+-            Ca_t = target[:,1]
+-            C_t  = target[:,2]
++            N_t = target[:, 0]
++            Ca_t = target[:, 1]
++            C_t = target[:, 2]
+ 
+-            Cb_t = generate_Cbeta(N_t,Ca_t,C_t) # (N,3)
++            Cb_t = generate_Cbeta(N_t, Ca_t, C_t)  # (N,3)
+ 
+-            dgram = torch.cdist(Cb[None,...], Cb_t[None,...], p=2) # (1,Lb,N)
++            dgram = torch.cdist(Cb[None, ...], Cb_t[None, ...], p=2)  # (1,Lb,N)
+ 
+         else:
+             # Use Ca dist for potential
+ 
+-            Ca = binder[:,1] # (Lb,3)
++            Ca = binder[:, 1]  # (Lb,3)
+ 
+-            Ca_t = target[:,1] # (N,3)
++            Ca_t = target[:, 1]  # (N,3)
+ 
+-            dgram = torch.cdist(Ca[None,...], Ca_t[None,...], p=2) # (1,Lb,N)
++            dgram = torch.cdist(Ca[None, ...], Ca_t[None, ...], p=2)  # (1,Lb,N)
+ 
+-        closest_dist = torch.min(dgram.squeeze(0), dim=1)[0] # (Lb)
++        closest_dist = torch.min(dgram.squeeze(0), dim=1)[0]  # (Lb)
+ 
+         # Cap the distance at a minimum value
+-        min_distance = self.min_dist * torch.ones_like(closest_dist) # (Lb)
+-        potential    = torch.maximum(min_distance, closest_dist) # (Lb)
++        min_distance = self.min_dist * torch.ones_like(closest_dist)  # (Lb)
++        potential = torch.maximum(min_distance, closest_dist)  # (Lb)
+ 
+         # torch.Tensor.backward() requires the potential to be a single value
+-        potential    = torch.sum(potential, dim=-1)
+-        
++        potential = torch.sum(potential, dim=-1)
++
+         return -1 * self.weight * potential
+ 
++
+ class binder_any_ReLU(Potential):
+     '''
+-        Given the current coordinates of the diffusion trajectory, calculate a potential that is the minimum distance between
+-        ANY residue and the closest target residue.
++      Given the current coordinates of the diffusion trajectory, calculate a potential that is the minimum distance between
++      ANY residue and the closest target residue.
+ 
+-        In contrast to binder_distance_ReLU this potential will only penalize a pose if all of the binder residues are outside
+-        of a certain distance from the target residues.
++      In contrast to binder_distance_ReLU this potential will only penalize a pose if all of the binder residues are outside
++      of a certain distance from the target residues.
+ 
+-        Author: NRB
+-    '''
++      Author: NRB
++  '''
+ 
+     def __init__(self, binderlen, hotspot_res, weight=1, min_dist=15, use_Cb=False):
+ 
+-        self.binderlen   = binderlen
++        self.binderlen = binderlen
+         self.hotspot_res = [res + binderlen for res in hotspot_res]
+-        self.weight      = weight
+-        self.min_dist    = min_dist
+-        self.use_Cb      = use_Cb
++        self.weight = weight
++        self.min_dist = min_dist
++        self.use_Cb = use_Cb
+ 
+     def compute(self, xyz):
+-        binder = xyz[:self.binderlen,:,:] # (Lb,27,3)
+-        target = xyz[self.hotspot_res,:,:] # (N,27,3)
++        binder = xyz[:self.binderlen, :, :]  # (Lb,27,3)
++        target = xyz[self.hotspot_res, :, :]  # (N,27,3)
+ 
+         if use_Cb:
+-            N  = binder[:,0]
+-            Ca = binder[:,1]
+-            C  = binder[:,2]
++            N = binder[:, 0]
++            Ca = binder[:, 1]
++            C = binder[:, 2]
+ 
+-            Cb = generate_Cbeta(N,Ca,C) # (Lb,3)
++            Cb = generate_Cbeta(N, Ca, C)  # (Lb,3)
+ 
+-            N_t  = target[:,0]
+-            Ca_t = target[:,1]
+-            C_t  = target[:,2]
++            N_t = target[:, 0]
++            Ca_t = target[:, 1]
++            C_t = target[:, 2]
+ 
+-            Cb_t = generate_Cbeta(N_t,Ca_t,C_t) # (N,3)
++            Cb_t = generate_Cbeta(N_t, Ca_t, C_t)  # (N,3)
+ 
+-            dgram = torch.cdist(Cb[None,...], Cb_t[None,...], p=2) # (1,Lb,N)
++            dgram = torch.cdist(Cb[None, ...], Cb_t[None, ...], p=2)  # (1,Lb,N)
+ 
+         else:
+             # Use Ca dist for potential
+ 
+-            Ca = binder[:,1] # (Lb,3)
++            Ca = binder[:, 1]  # (Lb,3)
+ 
+-            Ca_t = target[:,1] # (N,3)
++            Ca_t = target[:, 1]  # (N,3)
+ 
+-            dgram = torch.cdist(Ca[None,...], Ca_t[None,...], p=2) # (1,Lb,N)
++            dgram = torch.cdist(Ca[None, ...], Ca_t[None, ...], p=2)  # (1,Lb,N)
+ 
++        closest_dist = torch.min(dgram.squeeze(0))  # (1)
+ 
+-        closest_dist = torch.min(dgram.squeeze(0)) # (1)
+-
+-        potential    = torch.maximum(min_dist, closest_dist) # (1)
++        potential = torch.maximum(min_dist, closest_dist)  # (1)
+ 
+         return -1 * self.weight * potential
+ 
++zdna_coords = [17.075, 16.217, 17.345], [20.769, 13.67, 23.485], [15.286, 12.446, 24.378], [15.448, 8.277, 30.71], [11.854, 12.281, 31.863], [8.734, 10.351, 38.526]
++
++
++class zdna_binder(Potential, torch.nn.Module):
++    '''
++    Potential of aliginment binder backbone to extracted Z-DNA 2' and 4' C atoms from a model Z-DNA structure(pdb: 3P4J)
++    '''
++
++    def __init__(self, binderlen, weight=10.0):
++        super().__init__()
++        self.binderlen = binderlen
++        self.weight = weight
++        self.register_buffer('zdna_ref', torch.tensor(zdna_coords, dtype=torch.float32))
++
++    def compute(self, xyz):
++        binder_ca = xyz[:self.binderlen, 1]
++        binder_norm = self.center_coords(binder_ca)
++        zdna_norm = self.center_coords(self.zdna_ref)
++        rmsd = self.robust_alignment(binder_norm, zdna_norm)
++        return -self.weight * rmsd
++
++    def center_coords(self, coords):
++        centered = coords - coords.mean(dim=0, keepdim=True)
++        std = centered.std(dim=0).mean().clamp(min=1e-6)
++        return centered / std
++
++    def soft_assignment(self, P, Q):
++        dists = torch.cdist(Q, P)
++        weights = torch.exp(-dists ** 2 / 2)
++        return weights / (weights.sum(dim=1, keepdim=True) + 1e-6)
++
++    def weighted_kabsch(self, P, Q, W):
++        dtype = P.dtype
++        P = P.double()
++        Q = Q.double()
++        W = W.double()
++        w_sum = W.sum().clamp(min=1e-6)
++        centroid_P = (W.sum(dim=0) @ P) / w_sum
++        centroid_Q = (W.sum(dim=1) @ Q) / w_sum
++        P_cent = P - centroid_P
++        Q_cent = Q - centroid_Q
++        H = (W @ P_cent).T @ Q_cent
++        H = H + torch.eye(3, device=H.device).double() * 1e-6
++        U, _, Vh = torch.linalg.svd(H, full_matrices=False)
++        R = U @ Vh
++        det = torch.det(R)
++        R = R * torch.sign(det).unsqueeze(-1).unsqueeze(-1)
++        return R.to(dtype), (centroid_P - centroid_Q @ R).to(dtype)
++
++    def robust_alignment(self, P, Q, max_iter=10):
++        Q_current = Q.clone().requires_grad_(True)
++        prev_rmsd = torch.tensor(float('inf'), device=P.device)
++        rmsd = prev_rmsd
++        for _ in range(max_iter):
++            W = self.soft_assignment(P, Q_current)
++            R, t = self.weighted_kabsch(P, Q_current, W)
++            Q_new = (Q_current @ R) + t
++            residuals = torch.norm(Q_new - (W @ P), dim=1)
++            rmsd = torch.sqrt(torch.mean(residuals ** 2) + 1e-6)
++            Q_current = Q_new
++            rmsd = torch.where(prev_rmsd < rmsd, prev_rmsd, rmsd)
++        return rmsd
++
++
++from chemical import one_letter, aa2long
++
++
++class interface_forcefield(Potential):
++    '''
++    A force field-based potential to encourage interactions between binder and target using
++    van der Waals and electrostatic interactions.
++    '''
++
++    def __init__(self, binderlen, weight=1.0, epsilon=0.0001, sigma=3.5, r_lin=2.0):
++        self.binderlen = binderlen
++        self.weight = weight
++        self.epsilon = epsilon
++        self.sigma = sigma
++        self.r_lin = r_lin
++
++    def get_amber_charges(self):
++        backbone_charges = {
++            'N': -0.4157,
++            'H': 0.2719,
++            'CA': 0.0213,
++            'HA': 0.0876,
++            'C': 0.5973,
++            'O': -0.5679
++        }
++        sidechain_charges = {
++            'A': {'CB': -0.1825, 'HB1': 0.0603, 'HB2': 0.0603, 'HB3': 0.0603},
++            'R': {'CB': -0.0008, 'HB1': 0.0327, 'HB2': 0.0327, 'CG': -0.0177, 'HG1': 0.0285, 'HG2': 0.0285,
++                  'CD': 0.0486, 'HD1': 0.0687, 'HD2': 0.0687, 'NE': -0.5295, 'HE': 0.3456, 'CZ': 0.8076,
++                  'NH1': -0.8627, 'HH11': 0.4478, 'HH12': 0.4478, 'NH2': -0.8627, 'HH21': 0.4478, 'HH22': 0.4478},
++            'N': {'CB': -0.2041, 'HB1': 0.0797, 'HB2': 0.0797, 'CG': 0.7130, 'OD1': -0.5931, 'ND2': -0.9191,
++                  'HD21': 0.4095, 'HD22': 0.4095},
++            'D': {'CB': -0.0306, 'HB1': 0.0380, 'HB2': 0.0380, 'CG': 0.7994, 'OD1': -0.8014, 'OD2': -0.8014},
++            'C': {'CB': -0.1232, 'HB1': 0.1112, 'HB2': 0.1112, 'SG': -0.3119, 'HG': 0.2127},
++            'Q': {'CB': -0.0036, 'HB1': 0.0361, 'HB2': 0.0361, 'CG': -0.0641, 'HG1': 0.0351, 'HG2': 0.0351,
++                  'CD': 0.7358, 'OE1': -0.6086, 'NE2': -0.9573, 'HE21': 0.4251, 'HE22': 0.4251},
++            'E': {'CB': -0.0558, 'HB1': 0.0400, 'HB2': 0.0400, 'CG': 0.0136, 'HG1': 0.0425, 'HG2': 0.0425,
++                  'CD': 0.8054, 'OE1': -0.8188, 'OE2': -0.8188},
++            'G': {},
++            'H': {'CB': -0.0274, 'HB1': 0.0770, 'HB2': 0.0770, 'CG': 0.0266, 'ND1': -0.3821, 'HD1': 0.3649,
++                  'CE1': 0.2057, 'HE1': 0.2318, 'NE2': -0.4155, 'CD2': 0.1292, 'HD2': 0.1868},
++            'I': {'CB': 0.1303, 'HB': 0.0187, 'CG1': -0.0430, 'HG11': 0.0236, 'HG12': 0.0236, 'CG2': -0.3204,
++                  'HG21': 0.0882, 'HG22': 0.0882, 'HG23': 0.0882, 'CD1': -0.0660, 'HD11': 0.0196, 'HD12': 0.0196,
++                  'HD13': 0.0196},
++            'L': {'CB': -0.0518, 'HB1': 0.0457, 'HB2': 0.0457, 'CG': 0.3531, 'HG': -0.0361, 'CD1': -0.4121,
++                  'HD11': 0.1000, 'HD12': 0.1000, 'HD13': 0.1000, 'CD2': -0.4121, 'HD21': 0.1000, 'HD22': 0.1000,
++                  'HD23': 0.1000},
++            'K': {'CB': -0.0094, 'HB1': 0.0362, 'HB2': 0.0362, 'CG': -0.0174, 'HG1': 0.0103, 'HG2': 0.0103,
++                  'CD': -0.0479, 'HD1': 0.0621, 'HD2': 0.0621, 'CE': 0.3260, 'HE1': 0.0186, 'HE2': 0.0186,
++                  'NZ': -0.3854, 'HZ1': 0.3400, 'HZ2': 0.3400, 'HZ3': 0.3400},
++            'M': {'CB': -0.0343, 'HB1': 0.0488, 'HB2': 0.0488, 'CG': 0.0018, 'HG1': 0.0317, 'HG2': 0.0317,
++                  'SD': -0.2737, 'CE': -0.0536, 'HE1': 0.0625, 'HE2': 0.0625, 'HE3': 0.0625},
++            'F': {'CB': -0.0021, 'HB1': 0.0339, 'HB2': 0.0339, 'CG': 0.0118, 'CD1': -0.1394, 'HD1': 0.1334,
++                  'CE1': -0.1704, 'HE1': 0.1430, 'CZ': -0.1072, 'HZ': 0.1357, 'CE2': -0.1704, 'HE2': 0.1430,
++                  'CD2': -0.1394, 'HD2': 0.1334},
++            'P': {'CB': -0.0070, 'HB1': 0.0333, 'HB2': 0.0333, 'CG': 0.0189, 'HG1': 0.0213, 'HG2': 0.0213,
++                  'CD': 0.0192, 'HD1': 0.0391, 'HD2': 0.0391},
++            'S': {'CB': 0.1122, 'HB1': 0.0350, 'HB2': 0.0350, 'OG': -0.6546, 'HG': 0.4275},
++            'T': {'CB': 0.3654, 'HB': -0.0043, 'OG1': -0.6761, 'HG1': 0.4102, 'CG2': -0.2438, 'HG21': 0.0642,
++                  'HG22': 0.0642, 'HG23': 0.0642},
++            'W': {'CB': -0.0050, 'HB1': 0.0333, 'HB2': 0.0333, 'CG': -0.1415, 'CD1': 0.1638, 'HD1': 0.2062,
++                  'NE1': -0.3418, 'HE1': 0.3412, 'CE2': 0.1380, 'CZ2': -0.2601, 'HZ2': 0.1572, 'CH2': -0.1134,
++                  'HH2': 0.1417, 'CZ3': -0.1976, 'HZ3': 0.1447, 'CE3': 0.0176, 'HE3': 0.1500},
++            'Y': {'CB': -0.0014, 'HB1': 0.0295, 'HB2': 0.0295, 'CG': -0.0011, 'CD1': -0.1906, 'HD1': 0.1699,
++                  'CE1': -0.2341, 'HE1': 0.1656, 'CZ': 0.3226, 'OH': -0.5579, 'HH': 0.3992, 'CE2': -0.2341,
++                  'HE2': 0.1656, 'CD2': -0.1906, 'HD2': 0.1699},
++            'V': {'CB': 0.2985, 'HB': 0.0000, 'CG1': -0.3192, 'HG11': 0.0791, 'HG12': 0.0791, 'HG13': 0.0791,
++                  'CG2': -0.3192, 'HG21': 0.0791, 'HG22': 0.0791, 'HG23': 0.0791}
++        }
++        return backbone_charges, sidechain_charges
++
++    def damped_lj(self, dgram):
++        lj_term = 4 * self.epsilon * ((self.sigma / dgram) ** 12 - (self.sigma / dgram) ** 6)
++        y_at_r_lin = 4 * self.epsilon * ((self.sigma / self.r_lin) ** 12 - (self.sigma / self.r_lin) ** 6)
++        ydot_at_r_lin = -12 * self.epsilon * (self.sigma ** 12) / (self.r_lin ** 13) + 6 * self.epsilon * (
++                self.sigma ** 6) / (self.r_lin ** 7)
++        mask = dgram < self.r_lin
++        damped_term = ydot_at_r_lin * (dgram - self.r_lin) + y_at_r_lin
++        return mask * damped_term + (~mask) * lj_term
++
++    def compute(self, xyz, seq=""):
++        all_charges = []
++        backbone_charges, sidechain_charges = self.get_amber_charges()
++        for aa in seq:
++            aa_idx = one_letter.index(aa)
++            atom_names = aa2long[aa_idx]
++            charge_map = backbone_charges
++            charge_map.update(sidechain_charges[aa])
++            residue_charges = []
++            for name in atom_names:
++                if name is None:
++                    residue_charges.append(0.0)
++                else:
++                    clean_name = name.strip()
++                    if clean_name.startswith(('1', '2', '3')):
++                        base_name = clean_name[1:]
++                        num = clean_name[0]
++                        amber_name = f"{base_name}{num}"
++                    else:
++                        amber_name = clean_name
++                    residue_charges.append(charge_map.get(amber_name, 0.0))
++
++            all_charges.extend(residue_charges)
++        all_charges = torch.tensor(all_charges, device=xyz.device, dtype=xyz.dtype).requires_grad_(False)
++        binder_xyz = xyz[:self.binderlen]
++        target_xyz = xyz[self.binderlen:]
++        binder_atoms = binder_xyz.reshape(-1, 3)
++        target_atoms = target_xyz.reshape(-1, 3)
++        binder_charges = all_charges[:self.binderlen * 27]
++        target_charges = all_charges[self.binderlen * 27:]
++        dgram = torch.cdist(binder_atoms, target_atoms, p=2)
++        if len(dgram) > 0:
++            vdw = self.damped_lj(dgram)
++            vdw_energy = vdw.sum()
++        else:
++            vdw_energy = torch.tensor(0.0, device=xyz.device, dtype=xyz.dtype)
++        COULOMB_CONSTANT = 332.0637
++        DIELECTRIC = 4.0
++        if len(dgram) > 0:
++            q_pairs = binder_charges.unsqueeze(1) * target_charges.unsqueeze(0)
++            elec = COULOMB_CONSTANT * q_pairs / (DIELECTRIC * dgram)
++            elec_energy = elec.sum()
++        else:
++            elec_energy = torch.tensor(0.0, device=xyz.device, dtype=xyz.dtype)
++        total_energy = vdw_energy + elec_energy
++        return -self.weight * total_energy
++
++
+ # Dictionary of types of potentials indexed by name of potential. Used by PotentialManager.
+ # If you implement a new potential you must add it to this dictionary for it to be used by
+ # the PotentialManager
+-implemented_potentials = { 'monomer_ROG':          monomer_ROG,
+-                           'binder_ROG':           binder_ROG,
+-                           'binder_distance_ReLU': binder_distance_ReLU,
+-                           'binder_any_ReLU':      binder_any_ReLU,
+-                           'dimer_ROG':            dimer_ROG,
+-                           'binder_ncontacts':     binder_ncontacts,
+-                           'dimer_ncontacts':      dimer_ncontacts,
+-                           'interface_ncontacts':  interface_ncontacts,
+-                           'monomer_contacts':     monomer_contacts,
+-                           'olig_intra_contacts':  olig_intra_contacts,
+-                           'olig_contacts':        olig_contacts,
+-                           'substrate_contacts':    substrate_contacts}
+-
+-require_binderlen      = { 'binder_ROG',
+-                           'binder_distance_ReLU',
+-                           'binder_any_ReLU',
+-                           'dimer_ROG',
+-                           'binder_ncontacts',
+-                           'dimer_ncontacts',
+-                           'interface_ncontacts'}
+-
+-require_hotspot_res    = { 'binder_distance_ReLU',
+-                           'binder_any_ReLU' }
+-
++implemented_potentials = {'monomer_ROG': monomer_ROG,
++                          'binder_ROG': binder_ROG,
++                          'binder_distance_ReLU': binder_distance_ReLU,
++                          'binder_any_ReLU': binder_any_ReLU,
++                          'dimer_ROG': dimer_ROG,
++                          'binder_ncontacts': binder_ncontacts,
++                          'dimer_ncontacts': dimer_ncontacts,
++                          'interface_ncontacts': interface_ncontacts,
++                          'monomer_contacts': monomer_contacts,
++                          'olig_intra_contacts': olig_intra_contacts,
++                          'olig_contacts': olig_contacts,
++                          'substrate_contacts': substrate_contacts,
++                          'zdna_binder': zdna_binder,
++                          'interface_forcefield': interface_forcefield}
++
++require_binderlen = {'binder_ROG',
++                     'binder_distance_ReLU',
++                     'binder_any_ReLU',
++                     'dimer_ROG',
++                     'binder_ncontacts',
++                     'dimer_ncontacts',
++                     'interface_ncontacts',
++                     'zdna_binder',
++                     'interface_forcefield'}
++
++require_hotspot_res = {'binder_distance_ReLU',
++                       'binder_any_ReLU'}
++
++require_seq = {'interface_forcefield'}
+\ No newline at end of file

@@ -1,0 +1,10 @@
+equilibration of sen, 12A box, cut 10 A.
+ &cntrl
+  imin=0,irest=1,ntx=5,
+  nstlim=50000,dt=0.002,
+  ntc=2,ntf=2,
+  cut=10.0, ntb=2, barostat=2, ntp=1, taup=2.0,
+  ntpr=2000, ntwx=2000,
+  ntt=2,
+  temp0=300.0, ig=-1,
+ /

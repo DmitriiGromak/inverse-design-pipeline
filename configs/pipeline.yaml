@@ -1,0 +1,27 @@
+target:
+  name: ADAR1_Zalpha
+  uniprot_accession: P55265
+  domain_start: 133
+  domain_end: 207
+  scoring_start: 133
+  scoring_end: 209
+  sequence: QRILKFLEELGEGKATTAHDLSGKLGTPKKEINRVLYSLAKKGKLQKEAGTPPLWKI
+
+filtering:
+  min_plddt: 0.8
+  max_ipae: 10
+  max_rmsd: 3
+
+blast:
+  program: blastp
+  database: uniprotkb_swissprot
+  max_evalue: 1.0e-5
+  sleep_between_submissions: 1.0
+  poll_interval: 3.0
+
+scoring:
+  af3_pae_cutoff: 10
+  af3_dist_cutoff: 10
+  af2_pae_cutoff: 15
+  af2_dist_cutoff: 15
+  min_res_pairs: 10

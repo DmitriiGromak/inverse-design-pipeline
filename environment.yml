@@ -1,0 +1,11 @@
+name: inverse-design
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - numpy>=1.24
+  - pandas>=2.0
+  - matplotlib>=3.7
+  - requests>=2.31
+  - pyyaml>=6.0

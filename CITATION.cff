@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: "If you use this pipeline or custom RFdiffusion potential, please cite the preprint below."
+title: "Zalpha Interactome Inverse-Design Pipeline"
+authors:
+  - family-names: "Gromak"
+    given-names: "Dmitry"
+  - family-names: "Shaytan"
+    given-names: "Alexey K."
+  - family-names: "Herbert"
+    given-names: "Alan"
+  - family-names: "Poptsova"
+    given-names: "Maria"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.21229987"
+    description: "Zenodo archive of synthetic binder sequences and predictions"
+preferred-citation:
+  type: article
+  title: "The YTHDC1 glutamate-rich domain docks to the ADAR1 Zα Domain, linking the N⁶-methyladenosine modification of pre-mRNAs to dsRNA editing"
+  authors:
+    - family-names: "Gromak"
+      given-names: "Dmitry"
+    - family-names: "Shaytan"
+      given-names: "Alexey K."
+    - family-names: "Herbert"
+      given-names: "Alan"
+    - family-names: "Poptsova"
+      given-names: "Maria"
+  journal: "bioRxiv"
+  year: 2026
+  doi: "10.64898/2026.07.08.737312"

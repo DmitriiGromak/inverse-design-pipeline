@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# Data & large outputs (archived on Zenodo)
+data/
+results/
+*.pdb
+*.cif
+*.npz
+*.nc
+*.rst7
+*.prmtop
+*.mdcrd
+
+# OS / Editor artifacts
+*:Zone.Identifier
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.ipynb_checkpoints/

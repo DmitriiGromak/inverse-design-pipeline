@@ -1,0 +1,3 @@
+[submodule "external/RFdiffusion"]
+	path = external/RFdiffusion
+	url = https://github.com/DmitriiGromak/RFdiffusion.git
